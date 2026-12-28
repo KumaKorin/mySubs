@@ -2,50 +2,109 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Radix UI Colors 语义化色阶 (Slate / Blue / Green / Amber / Red / Purple) */
 @layer base {
   :root {
-    --background: 216 25% 96%;
-    --foreground: 224 71% 4%;
-    --card: 0 0% 100%;
-    --card-foreground: 224 71% 4%;
-    --card-border: 220 14% 88%;
-    --primary: 217 91% 60%;
-    --primary-foreground: 210 40% 98%;
-    --primary-hover: 221 83% 53%;
-    --muted: 220 14% 93%;
-    --muted-foreground: 220 9% 44%;
-    --accent: 220 14% 92%;
-    --accent-foreground: 224 71% 4%;
-    --border: 220 14% 88%;
-    --danger: 0 84% 60%;
-    --danger-foreground: 210 40% 98%;
-    --success: 142 71% 45%;
-    --success-foreground: 210 40% 98%;
+    /* Radix Slate Light */
+    --background: 210 20% 98%;          /* slate-2 #f9f9fb */
+    --foreground: 222 14% 12%;          /* slate-12 #1c2024 */
+    --card: 0 0% 100%;                  /* slate-1 #ffffff */
+    --card-foreground: 222 14% 12%;     /* slate-12 */
+    --card-border: 215 16% 86%;         /* slate-6 #d9d9e0 */
+    --muted: 216 18% 94%;               /* slate-3 #f0f0f3 */
+    --muted-foreground: 216 10% 42%;    /* slate-11 #60646c */
+    --accent: 216 16% 90%;              /* slate-4 #e8e8ec */
+    --accent-foreground: 222 14% 12%;   /* slate-12 */
+    --border: 215 16% 86%;              /* slate-6 */
+
+    /* Radix Blue Light */
+    --primary: 206 100% 46%;            /* blue-9 #0090ff */
+    --primary-foreground: 0 0% 100%;
+    --primary-hover: 208 98% 42%;       /* blue-10 #0588f0 */
+
+    /* Radix Red / Green / Amber Light */
+    --danger: 358 75% 59%;              /* red-9 #e5484d */
+    --danger-foreground: 0 0% 100%;
+    --success: 151 55% 42%;             /* green-9 #30a46c */
+    --success-foreground: 0 0% 100%;
+    --warning: 39 100% 57%;             /* amber-9 #ffc53d */
   }
 
   [data-theme='dark'],
   .dark {
-    --background: 225 28% 6%;
-    --foreground: 210 40% 98%;
-    --card: 224 20% 12%;
-    --card-foreground: 210 40% 98%;
-    --card-border: 220 18% 21%;
-    --primary: 217 91% 60%;
-    --primary-foreground: 210 40% 98%;
-    --primary-hover: 217 91% 68%;
-    --muted: 223 20% 15%;
-    --muted-foreground: 215 16% 65%;
-    --accent: 223 20% 15%;
-    --accent-foreground: 210 40% 98%;
-    --border: 220 18% 21%;
-    --danger: 0 74% 58%;
-    --danger-foreground: 210 40% 98%;
-    --success: 142 69% 50%;
-    --success-foreground: 210 40% 98%;
+    /* Radix Slate Dark */
+    --background: 220 12% 8%;           /* slate-1 #111113 */
+    --foreground: 210 17% 93%;          /* slate-12 #edeef0 */
+    --card: 220 11% 11%;                /* slate-2 #18191b */
+    --card-foreground: 210 17% 93%;     /* slate-12 */
+    --card-border: 220 10% 23%;         /* slate-6 #363a3f */
+    --muted: 220 10% 15%;               /* slate-3 #212225 */
+    --muted-foreground: 215 11% 69%;    /* slate-11 #b0b4ba */
+    --accent: 220 10% 18%;              /* slate-4 #272a2d */
+    --accent-foreground: 210 17% 93%;   /* slate-12 */
+    --border: 220 10% 23%;              /* slate-6 */
+
+    /* Radix Blue Dark */
+    --primary: 206 100% 50%;            /* blue-9 #0090ff */
+    --primary-foreground: 0 0% 100%;
+    --primary-hover: 209 100% 62%;      /* blue-10 #3b9eff */
+
+    /* Radix Red / Green / Amber Dark */
+    --danger: 358 75% 59%;              /* red-9 #e5484d */
+    --danger-foreground: 0 0% 100%;
+    --success: 151 55% 42%;             /* green-9 #30a46c */
+    --success-foreground: 0 0% 100%;
+    --warning: 39 100% 57%;             /* amber-9 #ffc53d */
+  }
+
+  /* 统一采用 0.5px 精细线条与克制 250ms ease-out 过渡 */
+  *,
+  ::before,
+  ::after {
+    border-color: hsl(var(--border));
+  }
+
+  body {
+    font-size: 14px;
+    line-height: 1.5;
+    background-color: hsl(var(--background));
+    color: hsl(var(--foreground));
+    -webkit-font-smoothing: antialiased;
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--primary));
+    outline-offset: 2px;
   }
 }
 
-/* 滚动条美化 */
+/* 0.5px 精细边框覆写 (兼顾高分屏与标准屏) */
+.border {
+  border-width: 0.5px;
+}
+.border-t {
+  border-top-width: 0.5px;
+}
+.border-b {
+  border-bottom-width: 0.5px;
+}
+.border-l {
+  border-left-width: 0.5px;
+}
+.border-r {
+  border-right-width: 0.5px;
+}
+
+/* 统一过渡曲线 */
+.transition-colors,
+.transition-all,
+.transition-opacity,
+.transition-transform {
+  transition-duration: 250ms;
+  transition-timing-function: ease-out;
+}
+
+/* 滚动条样式 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -59,6 +118,14 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: hsl(var(--muted-foreground) / 0.5);
+}
+
+/* 隐藏横向 tablist 滚动条 */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* CodeMirror 基础定制 */

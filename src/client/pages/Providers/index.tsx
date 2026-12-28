@@ -1,11 +1,13 @@
-import React, { useState } from 'react'
+import React, { useState, useMemo } from 'react'
 import { useAppData } from '../../context/DataContext'
-import { Provider } from '../../types'
+import { MergeProviderConfig, Provider, ProviderType, TrafficCheckItemResult } from '../../types'
 import { Icon } from '../../components/common/Icon'
 import { Button } from '../../components/common/Button'
 import { Input } from '../../components/common/Input'
 import { Switch } from '../../components/common/Switch'
 import { Select } from '../../components/common/Select'
+import { Modal } from '../../components/common/Modal'
+import { YamlEditor } from '../../components/editor/YamlEditor'
 import { ManualNodeModal, yamlToNodesList } from './ManualNodeModal'
 import { apiRequest } from '../../services/api'
 import { useToast } from '../../components/common/Toast'
@@ -17,21 +19,21 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-
 function getProtocolBadgeClass(type: string): string {
   switch (type?.toLowerCase()) {
     case 'socks5':
-      return 'bg-blue-500/15 text-blue-400 border border-blue-500/30'
+      return 'bg-blue-500/15 text-blue-500 border border-blue-500/30'
     case 'http':
-      return 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+      return 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/30'
     case 'ss':
-      return 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+      return 'bg-amber-500/15 text-amber-500 border border-amber-500/30'
     case 'vmess':
-      return 'bg-purple-500/15 text-purple-400 border border-purple-500/30'
+      return 'bg-purple-500/15 text-purple-500 border border-purple-500/30'
     case 'vless':
-      return 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30'
+      return 'bg-cyan-500/15 text-cyan-500 border border-cyan-500/30'
     case 'trojan':
-      return 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+      return 'bg-rose-500/15 text-rose-500 border border-rose-500/30'
     case 'hysteria2':
-      return 'bg-pink-500/15 text-pink-400 border border-pink-500/30'
+      return 'bg-pink-500/15 text-pink-500 border border-pink-500/30'
     case 'tuic':
-      return 'bg-violet-500/15 text-violet-400 border border-violet-500/30'
+      return 'bg-violet-500/15 text-violet-500 border border-violet-500/30'
     default:
       return 'bg-muted text-muted-foreground border border-border'
   }
@@ -45,19 +47,64 @@ const DEFAULT_MANUAL_NODES_TEMPLATE = `proxies:
     udp: true
 `
 
+const DEFAULT_MERGE_CONFIG: MergeProviderConfig = {
+  dedupeStrategy: 'server_port_type',
+  renameStrategy: 'prefix_on_conflict',
+  skipExhaustedSources: true,
+  aggregateTraffic: true
+}
+
+interface MergedPreviewData {
+  yaml: string
+  userInfo: string | null
+  nodeCount: number
+  activeSourceCount: number
+  skippedSourceCount: number
+  sourceDetails: Array<{
+    id: string
+    name: string
+    providerType: string
+    status: 'ok' | 'skipped_exhausted' | 'error'
+    nodeCount: number
+    trafficInfo: string | null
+    message?: string
+  }>
+}
+
 export const ProvidersPage: React.FC = () => {
   const { data, setProvidersPool } = useAppData()
   const { success, error } = useToast()
-  const { confirm, alert } = useDialog()
+  const { confirm } = useDialog()
 
   const providers = data?.providersPool || []
   const hasGlobalProxy = !!data?.settings?.proxyUrlTemplate
-  const [saving, setSaving] = useState(false)
-  const [activeModalProviderId, setActiveModalProviderId] = useState<string | null>(null)
+  const defaultThresholdMb = Number(data?.settings?.defaultTrafficThresholdMb) || 0
 
+  const [saving, setSaving] = useState(false)
+  const [sweeping, setSweeping] = useState(false)
+  const [activeModalProviderId, setActiveModalProviderId] = useState<string | null>(null)
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({})
+  const [mergedPreview, setMergedPreview] = useState<{ title: string; data: MergedPreviewData } | null>(null)
+  const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null)
 
   const activeModalProvider = providers.find(p => p.id === activeModalProviderId) || null
+
+  // 缓存每个自定义节点源的 YAML 解析结果，避免输入其他字段时重复解析
+  const parsedCustomNodesMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof yamlToNodesList>>()
+    for (const p of providers) {
+      if (p.providerType === 'custom') {
+        map.set(p.id, yamlToNodesList(p.customNodesYaml || ''))
+      }
+    }
+    return map
+  }, [providers])
+
+  // 可被聚合合并源引用的子源 (全部外部源与手动源)
+  const mergeableSources = useMemo(
+    () => providers.filter(p => (p.providerType || 'external') !== 'merged'),
+    [providers]
+  )
 
   const handleRefreshTraffic = async (id: string) => {
     setRefreshingIds(prev => ({ ...prev, [id]: true }))
@@ -67,28 +114,42 @@ export const ProvidersPage: React.FC = () => {
         status: number
         lastTrafficInfo: string | null
         lastFetchedAt: string
+        autoDisabled?: boolean
+        autoDisabledReason?: 'traffic_exhausted' | 'expired' | null
+        action?: string
+        nodeCount?: number
       }>(`/api/providers/${id}/refresh-traffic`, { method: 'POST' })
 
       if (res.success && res.data) {
+        const d = res.data
         setProvidersPool(
           providers.map(p =>
             p.id === id
               ? {
                   ...p,
-                  lastStatus: res.data!.status,
-                  lastTrafficInfo: res.data!.lastTrafficInfo,
-                  lastFetchedAt: res.data!.lastFetchedAt
+                  lastStatus: d.status,
+                  lastTrafficInfo: d.lastTrafficInfo,
+                  lastFetchedAt: d.lastFetchedAt,
+                  autoDisabled: d.autoDisabled ?? p.autoDisabled,
+                  autoDisabledReason: d.autoDisabledReason ?? null
                 }
               : p
           )
         )
-        if (res.data.lastTrafficInfo) {
-          success('已成功获取上游订阅最新流量与状态')
+
+        if (d.action === 'disabled') {
+          success('已更新流量，检测到耗尽或到期并自动停用')
+        } else if (d.action === 'restored') {
+          success('检测到流量恢复，已自动重新启用')
+        } else if (d.nodeCount !== undefined) {
+          success(`聚合源已刷新，合并有效节点 ${d.nodeCount} 个`)
+        } else if (d.lastTrafficInfo) {
+          success('流量与状态已更新')
         } else {
-          success(`已更新状态 (${res.data.status} OK)，但上游机场未下发流量报头`)
+          success(`状态正常 (${d.status})，上游未返回流量报头`)
         }
       } else {
-        error(res.error || '拉取失败')
+        error(res.error || '刷新失败')
       }
     } catch (err: any) {
       error(err.message || '网络请求失败')
@@ -97,10 +158,85 @@ export const ProvidersPage: React.FC = () => {
     }
   }
 
-  const handleAddProvider = (providerType: 'external' | 'custom' = 'external') => {
+  const handleSweepAllTraffic = async () => {
+    setSweeping(true)
+    try {
+      const res = await apiRequest<{
+        checkedCount: number
+        disabledCount: number
+        restoredCount: number
+        errorCount: number
+        results: TrafficCheckItemResult[]
+        providers: Provider[]
+      }>('/api/providers/check-traffic', {
+        method: 'POST',
+        body: JSON.stringify({ onlyAutoEnabled: false })
+      })
+
+      if (res.success && res.data) {
+        if (Array.isArray(res.data.providers)) {
+          setProvidersPool(res.data.providers)
+        }
+        const { checkedCount, disabledCount, restoredCount, errorCount } = res.data
+        success(
+          `巡检完成：检测 ${checkedCount} 个源，自动停用 ${disabledCount} 个，自动恢复 ${restoredCount} 个${
+            errorCount > 0 ? `，失败 ${errorCount} 个` : ''
+          }`
+        )
+      } else {
+        error(res.error || '批量巡检失败')
+      }
+    } finally {
+      setSweeping(false)
+    }
+  }
+
+  const handleManualRestore = async (id: string) => {
+    const res = await apiRequest(`/api/providers/${id}/restore`, { method: 'POST' })
+    if (res.success) {
+      setProvidersPool(
+        providers.map(p =>
+          p.id === id ? { ...p, autoDisabled: false, autoDisabledReason: null, autoDisabledAt: null } : p
+        )
+      )
+      success('已恢复该订阅源下发')
+    } else {
+      error(res.error || '恢复失败')
+    }
+  }
+
+  const handlePreviewMerged = async (provider: Provider) => {
+    setPreviewLoadingId(provider.id)
+    try {
+      const res = await apiRequest<MergedPreviewData>(
+        `/api/providers/${provider.id}/merged-preview?refresh=1`
+      )
+      if (res.success && res.data) {
+        setMergedPreview({ title: provider.name, data: res.data })
+      } else {
+        error(res.error || '预览失败，请先保存资源池')
+      }
+    } finally {
+      setPreviewLoadingId(null)
+    }
+  }
+
+  const handleAddProvider = (providerType: ProviderType = 'external') => {
+    const baseName =
+      providerType === 'custom'
+        ? `手动节点_${providers.length + 1}`
+        : providerType === 'merged'
+        ? `聚合订阅_${providers.length + 1}`
+        : `订阅源_${providers.length + 1}`
+
+    const defaultSources =
+      providerType === 'merged'
+        ? mergeableSources.filter(s => (s.providerType || 'external') === 'external').slice(0, 2).map(s => s.id)
+        : []
+
     const newProv: Provider = {
       id: crypto.randomUUID(),
-      name: providerType === 'custom' ? `伪装节点_${providers.length + 1}` : `Provider_${providers.length + 1}`,
+      name: baseName,
       providerType,
       urlMode: 'direct',
       useCustomProxy: false,
@@ -110,37 +246,66 @@ export const ProvidersPage: React.FC = () => {
       customNodesYaml: providerType === 'custom' ? DEFAULT_MANUAL_NODES_TEMPLATE : '',
       interval: 36000,
       healthCheckEnable: true,
-      healthCheckInterval: 36000
+      healthCheckInterval: 36000,
+      autoDisableOnExhaust: providerType === 'external',
+      trafficThresholdMb: 0,
+      mergeSourceIds: defaultSources,
+      mergeConfig: providerType === 'merged' ? { ...DEFAULT_MERGE_CONFIG } : undefined
     }
+
     setProvidersPool([...providers, newProv])
-    success(
-      providerType === 'custom'
-        ? '已创建订阅伪装卡片，填写您的自定义节点后点击右上角保存'
-        : '已添加外部订阅源卡片，完善信息后点击保存'
-    )
+    success(`已新增「${baseName}」，完善后点击保存`)
   }
 
   const handleRemoveProvider = async (id: string, name: string) => {
     const confirmed = await confirm({
-      title: '删除订阅源确认',
-      message: `确定要从资源池中移除「${name}」吗？如果已有 Profile 引用该源，分发配置将自动解绑。`,
+      title: '删除订阅源',
+      message: `确定从资源池移除「${name}」吗？`,
       variant: 'danger',
       confirmText: '确认移除'
     })
 
     if (confirmed) {
-      setProvidersPool(providers.filter(p => p.id !== id))
-      success(`已从资源池移除「${name}」`)
+      setProvidersPool(
+        providers
+          .filter(p => p.id !== id)
+          .map(p =>
+            p.providerType === 'merged' && Array.isArray(p.mergeSourceIds)
+              ? { ...p, mergeSourceIds: p.mergeSourceIds.filter(sid => sid !== id) }
+              : p
+          )
+      )
+      success(`已移除「${name}」`)
     }
   }
 
   const handleUpdateProvider = (id: string, fields: Partial<Provider>) => {
-    const updated = providers.map(p => (p.id === id ? { ...p, ...fields } : p))
-    setProvidersPool(updated)
+    setProvidersPool(providers.map(p => (p.id === id ? { ...p, ...fields } : p)))
+  }
+
+  const toggleMergeSource = (mergedId: string, sourceId: string) => {
+    const target = providers.find(p => p.id === mergedId)
+    if (!target) return
+    const current = Array.isArray(target.mergeSourceIds) ? [...target.mergeSourceIds] : []
+    const next = current.includes(sourceId)
+      ? current.filter(x => x !== sourceId)
+      : [...current, sourceId]
+    handleUpdateProvider(mergedId, { mergeSourceIds: next })
+  }
+
+  const updateMergeConfig = (mergedId: string, partial: Partial<MergeProviderConfig>) => {
+    const target = providers.find(p => p.id === mergedId)
+    if (!target) return
+    handleUpdateProvider(mergedId, {
+      mergeConfig: {
+        ...DEFAULT_MERGE_CONFIG,
+        ...(target.mergeConfig || {}),
+        ...partial
+      }
+    })
   }
 
   const handleSave = async () => {
-    // 统一确保所有 Provider ID 均为标准 UUID 规范
     const normalizedProviders = providers.map(p => {
       if (!p.id || !UUID_REGEX.test(p.id)) {
         return { ...p, id: crypto.randomUUID() }
@@ -158,7 +323,7 @@ export const ProvidersPage: React.FC = () => {
 
       if (res.success) {
         if (res.data) setProvidersPool(res.data)
-        success('Provider 资源池配置已成功保存')
+        success('资源池配置已保存')
       } else {
         error(res.error || '保存失败')
       }
@@ -168,146 +333,178 @@ export const ProvidersPage: React.FC = () => {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      {/* 顶部操作卡 */}
-      <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl bg-card border border-card-border shadow-sm">
-        <div>
-          <h2 className="font-bold text-base text-foreground flex items-center gap-2">
-            <Icon name="ri-archive-line text-primary" /> Provider 节点资源池与订阅伪装
+    <div className="flex flex-col gap-5">
+      {/* 顶部操作栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-card border border-card-border">
+        <div className="flex items-center gap-2">
+          <Icon name="ri-archive-line text-primary text-lg" />
+          <h2 className="font-semibold text-base text-foreground">
+            Provider 资源池 ({providers.length})
           </h2>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            在此集中维护外部机场订阅或手动添加 SOCKS/HTTP 伪装节点，修改后所有引用的 Profile 自动同步生效。
-          </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <Button
             variant="secondary"
-            size="md"
+            size="sm"
+            icon={sweeping ? 'ri-loader-4-line animate-spin' : 'ri-radar-line'}
+            loading={sweeping}
+            onClick={handleSweepAllTraffic}
+          >
+            巡检流量
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             icon="ri-add-line"
             onClick={() => handleAddProvider('external')}
           >
-            外部机场订阅
+            外部订阅
           </Button>
           <Button
             variant="secondary"
-            size="md"
+            size="sm"
+            icon="ri-git-merge-line"
+            onClick={() => handleAddProvider('merged')}
+          >
+            聚合合并订阅
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             icon="ri-shield-user-line"
             onClick={() => handleAddProvider('custom')}
           >
-            伪装手动节点源
+            手动节点源
           </Button>
-          <Button
-            variant="primary"
-            size="md"
-            icon="ri-save-line"
-            loading={saving}
-            onClick={handleSave}
-          >
+          <Button variant="primary" size="md" icon="ri-save-line" loading={saving} onClick={handleSave}>
             保存资源池
           </Button>
         </div>
       </div>
 
-      {/* 列表渲染 */}
+      {/* 列表区 */}
       {providers.length === 0 ? (
-        <div className="flex flex-col items-center justify-center py-20 px-4 text-center bg-card border border-dashed border-border rounded-xl">
-          <div className="w-12 h-12 rounded-full bg-primary/10 text-primary flex items-center justify-center text-2xl mb-3">
-            <Icon name="ri-plug-line" />
-          </div>
-          <h3 className="font-semibold text-sm text-foreground">资源池中暂无订阅源</h3>
-          <p className="text-xs text-muted-foreground mt-1 max-w-sm">
-            您可以添加常规机场的订阅链接，也可以创建包含 SOCKS/HTTP 手动节点的「订阅伪装」源。
-          </p>
-          <div className="flex items-center gap-3 mt-4">
+        <div className="flex flex-col items-center justify-center py-16 px-4 text-center bg-card border border-dashed border-border rounded-xl gap-4">
+          <Icon name="ri-plug-line text-primary text-2xl" />
+          <span className="text-sm font-medium text-foreground">资源池为空</span>
+          <div className="flex items-center gap-2 flex-wrap justify-center">
             <Button variant="primary" size="sm" onClick={() => handleAddProvider('external')}>
-              外部机场订阅
+              添加外部订阅
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => handleAddProvider('merged')}>
+              创建聚合合并订阅
             </Button>
             <Button variant="secondary" size="sm" onClick={() => handleAddProvider('custom')}>
-              伪装手动节点源
+              创建手动节点源
             </Button>
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-5">
+        <div className="grid grid-cols-1 gap-4">
           {providers.map((p, idx) => {
-            const isCustom = p.providerType === 'custom'
+            const pType: ProviderType = p.providerType || 'external'
+            const isCustom = pType === 'custom'
+            const isMerged = pType === 'merged'
+            const effectiveThreshold =
+              p.trafficThresholdMb && p.trafficThresholdMb > 0 ? p.trafficThresholdMb : defaultThresholdMb
+            const traffic = parseTrafficInfo(p.lastTrafficInfo, effectiveThreshold)
 
             return (
               <div
                 key={p.id}
-                className="flex flex-col gap-4 p-5 rounded-xl bg-card border border-card-border shadow-sm"
+                className={`flex flex-col gap-4 p-4 rounded-xl bg-card border ${
+                  p.autoDisabled ? 'border-danger/50' : 'border-card-border'
+                }`}
               >
-                {/* 卡片头部 */}
-                <div className="flex items-center justify-between border-b border-border/70 pb-3 flex-wrap gap-2">
-                  <div className="flex items-center gap-3">
-                    <span className="px-2 py-0.5 rounded bg-primary/10 text-primary text-xs font-mono font-bold">
+                {/* 头部 */}
+                <div className="flex items-center justify-between border-b border-border pb-3 flex-wrap gap-2">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <span className="px-2 py-0.5 rounded bg-muted text-muted-foreground text-xs font-mono font-semibold">
                       #{idx + 1}
                     </span>
                     <span className="font-semibold text-sm text-foreground">
-                      {p.name || '未命名 Provider'}
+                      {p.name || '未命名'}
                     </span>
                     <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border ${
                         isCustom
-                          ? 'bg-purple-500/15 text-purple-400 border border-purple-500/30'
-                          : 'bg-sky-500/15 text-sky-400 border border-sky-500/30'
+                          ? 'bg-purple-500/10 text-purple-500 border-purple-500/25'
+                          : isMerged
+                          ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/25'
+                          : 'bg-primary/10 text-primary border-primary/25'
                       }`}
                     >
-                      <Icon name={isCustom ? 'ri-shield-user-line text-xs' : 'ri-flight-takeoff-line text-xs'} />
-                      <span>{isCustom ? '订阅伪装 (手动节点)' : '外部订阅源'}</span>
-                    </span>
-                    <span className="text-[11px] font-mono text-muted-foreground" title={p.id}>
-                      ID: {p.id.length > 18 ? `${p.id.slice(0, 8)}...${p.id.slice(-4)}` : p.id}
+                      <Icon
+                        name={
+                          isCustom
+                            ? 'ri-shield-user-line'
+                            : isMerged
+                            ? 'ri-git-merge-line'
+                            : 'ri-flight-takeoff-line'
+                        }
+                      />
+                      <span>{isCustom ? '手动节点' : isMerged ? '聚合合并' : '外部订阅'}</span>
                     </span>
 
-                    {/* 状态与健康指示器 */}
+                    {p.autoDisabled && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-danger/15 text-danger border border-danger/30">
+                        <Icon name="ri-pause-circle-line" />
+                        <span>{p.autoDisabledReason === 'expired' ? '已到期自动停用' : '流量用尽自动停用'}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleManualRestore(p.id)}
+                          className="underline ml-1 hover:opacity-80"
+                        >
+                          恢复
+                        </button>
+                      </span>
+                    )}
+
                     {p.lastStatus ? (
                       p.lastStatus >= 200 && p.lastStatus < 300 ? (
                         <span
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
-                          title={`最近拉取成功: ${formatRelativeTime(p.lastFetchedAt)}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono bg-success/10 text-success border border-success/25"
+                          title={`上次拉取: ${formatRelativeTime(p.lastFetchedAt)}`}
                         >
-                          <Icon name="ri-checkbox-circle-fill text-xs" /> {p.lastStatus} OK
+                          {p.lastStatus} OK
                         </span>
                       ) : (
                         <span
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-rose-500/15 text-rose-400 border border-rose-500/30"
-                          title={`最近拉取失败: ${formatRelativeTime(p.lastFetchedAt)}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono bg-danger/10 text-danger border border-danger/25"
+                          title={`上次拉取: ${formatRelativeTime(p.lastFetchedAt)}`}
                         >
-                          <Icon name="ri-error-warning-fill text-xs" /> {p.lastStatus} Err
+                          {p.lastStatus} Err
                         </span>
                       )
-                    ) : (
-                      <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono text-muted-foreground bg-muted/30 border border-border"
-                        title="尚未进行拉取检测"
-                      >
-                        <Icon name="ri-indeterminate-circle-line text-xs" /> 未拉取
-                      </span>
-                    )}
+                    ) : null}
                   </div>
 
                   <div className="flex items-center gap-2">
                     <Select
-                      value={p.providerType || 'external'}
-                      onChange={val =>
+                      value={pType}
+                      onChange={val => {
+                        const nextType = val as ProviderType
                         handleUpdateProvider(p.id, {
-                          providerType: val as 'external' | 'custom',
+                          providerType: nextType,
                           customNodesYaml:
-                            val === 'custom' && !p.customNodesYaml
+                            nextType === 'custom' && !p.customNodesYaml
                               ? DEFAULT_MANUAL_NODES_TEMPLATE
-                              : p.customNodesYaml
+                              : p.customNodesYaml,
+                          mergeConfig:
+                            nextType === 'merged' && !p.mergeConfig
+                              ? { ...DEFAULT_MERGE_CONFIG }
+                              : p.mergeConfig
                         })
-                      }
+                      }}
                       options={[
-                        { value: 'external', label: '外部机场订阅', icon: 'ri-flight-takeoff-line' },
-                        { value: 'custom', label: '订阅伪装 (手动节点)', icon: 'ri-shield-user-line' }
+                        { value: 'external', label: '外部订阅', icon: 'ri-flight-takeoff-line' },
+                        { value: 'merged', label: '聚合合并', icon: 'ri-git-merge-line' },
+                        { value: 'custom', label: '手动节点', icon: 'ri-shield-user-line' }
                       ]}
                       size="sm"
-                      width="w-[185px]"
+                      width="w-[140px]"
                     />
-
                     <Button
                       variant="ghost"
                       size="sm"
@@ -319,183 +516,155 @@ export const ProvidersPage: React.FC = () => {
                   </div>
                 </div>
 
-                {/* 流量统计展示大盘 (v1 特性现代升级) */}
-                {(() => {
-                  const traffic = parseTrafficInfo(p.lastTrafficInfo)
-                  if (traffic) {
-                    return (
-                      <div className="p-3.5 rounded-xl border border-primary/20 bg-primary/5 flex flex-col gap-2 shadow-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <Icon name="ri-pie-chart-2-line text-primary text-sm" />
-                            <span className="text-muted-foreground">
-                              已用流量: <b className="text-foreground font-mono">{traffic.usedStr}</b> / <span className="font-mono">{traffic.totalStr}</span>
-                            </span>
-                            <span className="text-emerald-400 font-medium font-mono">
-                              (剩余 {traffic.remainingStr})
-                            </span>
-                          </div>
-
-                          <div className="flex items-center gap-3">
-                            <span className={`flex items-center gap-1 text-xs ${traffic.isExpired ? 'text-rose-400 font-bold' : 'text-muted-foreground'}`}>
-                              <Icon name="ri-calendar-event-line" />
-                              到期: {traffic.expireDate} {traffic.isExpired && '(已过期)'}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={refreshingIds[p.id]}
-                              onClick={() => handleRefreshTraffic(p.id)}
-                              className="px-2 py-0.5 rounded-md text-xs text-primary hover:bg-primary/10 transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-50 font-medium"
-                              title="点击实时向上游机场刷新流量与状态"
-                            >
-                              <Icon name={refreshingIds[p.id] ? "ri-loader-4-line animate-spin" : "ri-refresh-line"} />
-                              <span>{refreshingIds[p.id] ? '刷新中...' : '刷新流量'}</span>
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* 进度条 */}
-                        <div className="h-2 rounded-full bg-muted/60 overflow-hidden relative">
-                          <div
-                            className={`h-full rounded-full transition-all duration-500 ${
-                              traffic.percent >= 90
-                                ? 'bg-rose-500'
-                                : traffic.percent >= 75
-                                ? 'bg-amber-500'
-                                : 'bg-gradient-to-r from-blue-500 to-primary'
+                {/* 流量进度区 (外部源与聚合源均展示) */}
+                {!isCustom && (
+                  traffic ? (
+                    <div className="p-3 rounded-lg border border-border bg-muted/20 flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-muted-foreground">
+                            已用 <b className="text-foreground font-mono">{traffic.usedStr}</b> /{' '}
+                            <span className="font-mono">{traffic.totalStr}</span>
+                          </span>
+                          <span
+                            className={`font-mono font-semibold ${
+                              traffic.isExhausted ? 'text-danger' : 'text-success'
                             }`}
-                            style={{ width: `${traffic.percent}%` }}
-                          />
+                          >
+                            剩余 {traffic.remainingStr}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-3">
+                          <span
+                            className={`text-xs ${
+                              traffic.isExpired ? 'text-danger font-semibold' : 'text-muted-foreground'
+                            }`}
+                          >
+                            到期 {traffic.expireDate}
+                            {traffic.isExpired ? ' (已过期)' : ''}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={refreshingIds[p.id]}
+                            onClick={() => handleRefreshTraffic(p.id)}
+                            className="px-2 py-0.5 rounded text-xs text-primary hover:bg-primary/10 transition-colors flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Icon
+                              name={refreshingIds[p.id] ? 'ri-loader-4-line animate-spin' : 'ri-refresh-line'}
+                            />
+                            <span>{refreshingIds[p.id] ? '刷新中' : '刷新'}</span>
+                          </button>
                         </div>
                       </div>
-                    )
-                  }
 
-                  if (!isCustom) {
-                    return (
-                      <div className="p-3 rounded-lg border border-dashed border-border bg-muted/10 flex items-center justify-between flex-wrap gap-2 text-xs text-muted-foreground">
-                        <span className="flex items-center gap-1.5">
-                          <Icon name="ri-information-line text-primary" />
-                          {p.lastStatus
-                            ? `上次拉取时间: ${formatRelativeTime(p.lastFetchedAt)} (机场未返回流量报头)`
-                            : '暂未拉取流量信息，可点击右侧按钮向上游检测'}
-                        </span>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          icon={refreshingIds[p.id] ? "ri-loader-4-line animate-spin" : "ri-refresh-line"}
-                          onClick={() => handleRefreshTraffic(p.id)}
-                          disabled={refreshingIds[p.id] || !p.url}
-                        >
-                          {refreshingIds[p.id] ? '拉取中...' : '检测并拉取流量'}
-                        </Button>
+                      <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            traffic.isExhausted || traffic.percent >= 95
+                              ? 'bg-danger'
+                              : traffic.percent >= 80
+                              ? 'bg-amber-500'
+                              : 'bg-primary'
+                          }`}
+                          style={{ width: `${traffic.percent}%` }}
+                        />
                       </div>
-                    )
-                  }
+                    </div>
+                  ) : (
+                    <div className="px-3 py-2 rounded-lg border border-dashed border-border bg-muted/10 flex items-center justify-between flex-wrap gap-2 text-xs text-muted-foreground">
+                      <span>
+                        {p.lastFetchedAt
+                          ? `上次同步 ${formatRelativeTime(p.lastFetchedAt)}，未返回流量报头`
+                          : '尚未获取流量信息'}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={refreshingIds[p.id] ? 'ri-loader-4-line animate-spin' : 'ri-refresh-line'}
+                        onClick={() => handleRefreshTraffic(p.id)}
+                        disabled={refreshingIds[p.id] || (!isMerged && !p.url)}
+                      >
+                        {refreshingIds[p.id] ? '检测中' : '检测流量'}
+                      </Button>
+                    </div>
+                  )
+                )}
 
-                  return null
-                })()}
-
-                {/* 字段输入 */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* 基础标识字段 */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <Input
-                    label="Provider 标识名称 (Clash 策略组引用名称)"
+                    label="标识名称 (Clash 引用名)"
                     value={p.name || ''}
-                    placeholder="如: LiangXin / My_VPS_Nodes"
+                    placeholder="例如 Airport_Main"
                     onChange={e => handleUpdateProvider(p.id, { name: e.target.value })}
                   />
                   <Input
-                    label="代理策略组 (Proxy)"
+                    label="拉取代理策略 (proxy)"
                     value={p.proxy || 'DIRECT'}
                     placeholder="DIRECT"
                     onChange={e => handleUpdateProvider(p.id, { proxy: e.target.value })}
                   />
                 </div>
 
-                {/* 外部 URL 或 伪装节点卡片展示区 */}
+                {/* 类型专属配置区 */}
                 {isCustom ? (
                   (() => {
-                    const nodes = yamlToNodesList(p.customNodesYaml || '')
+                    const nodes = parsedCustomNodesMap.get(p.id) || []
                     return (
-                      <div className="flex flex-col gap-3 p-4 rounded-xl border border-purple-500/25 bg-purple-500/5">
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-500/15 pb-2.5">
-                          <div className="flex items-center gap-2">
-                            <div className="w-6 h-6 rounded-md bg-purple-500/20 text-purple-400 flex items-center justify-center text-xs">
-                              <Icon name="ri-shield-user-line" />
-                            </div>
-                            <span className="text-xs font-semibold text-foreground">伪装代理节点卡片池</span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-purple-500/20 text-purple-300 font-mono">
-                              {nodes.length} 个节点
-                            </span>
-                          </div>
-
+                      <div className="flex flex-col gap-3 p-3.5 rounded-xl border border-purple-500/25 bg-purple-500/5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-foreground">
+                            手动节点 ({nodes.length})
+                          </span>
                           <Button
                             variant="primary"
                             size="sm"
                             icon="ri-settings-4-line"
                             onClick={() => setActiveModalProviderId(p.id)}
-                            className="bg-purple-600 hover:bg-purple-700 text-white border-purple-500 text-xs"
                           >
                             配置节点
                           </Button>
                         </div>
 
                         {nodes.length === 0 ? (
-                          <div
+                          <button
+                            type="button"
                             onClick={() => setActiveModalProviderId(p.id)}
-                            className="flex flex-col items-center justify-center py-8 px-4 rounded-lg border border-dashed border-purple-500/30 bg-purple-500/5 cursor-pointer hover:bg-purple-500/10 transition-colors text-center gap-2"
+                            className="py-6 rounded-lg border border-dashed border-purple-500/30 text-xs text-muted-foreground hover:bg-purple-500/10 transition-colors"
                           >
-                            <div className="w-9 h-9 rounded-full bg-purple-500/20 text-purple-400 flex items-center justify-center text-base">
-                              <Icon name="ri-add-line" />
-                            </div>
-                            <span className="text-xs text-foreground font-medium">暂无节点，点击此处打开配置面板添加节点</span>
-                            <span className="text-[11px] text-muted-foreground">支持 SOCKS5 / HTTP / SS / VMess / VLESS / Trojan / Hy2 / TUIC 多协议可视化维护</span>
-                          </div>
+                            点击添加节点或粘贴分享链接导入
+                          </button>
                         ) : (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                             {nodes.map(node => (
                               <div
                                 key={node.id}
                                 onClick={() => setActiveModalProviderId(p.id)}
-                                className="p-3 rounded-lg border border-border bg-card hover:border-purple-500/50 hover:bg-card/90 transition-all cursor-pointer flex flex-col justify-between gap-2 shadow-xs group"
-                                title="点击打开节点配置弹窗编辑"
+                                className="p-2.5 rounded-lg border border-border bg-card hover:border-primary/50 transition-colors cursor-pointer flex flex-col gap-1.5"
                               >
-                                <div className="flex items-start justify-between gap-2">
-                                  <span className="text-xs font-semibold text-foreground truncate group-hover:text-primary transition-colors">
-                                    {node.name || '未命名节点'}
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-foreground truncate">
+                                    {node.name || '未命名'}
                                   </span>
-                                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase shrink-0 ${getProtocolBadgeClass(node.type)}`}>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-xs font-mono uppercase shrink-0 ${getProtocolBadgeClass(
+                                      node.type
+                                    )}`}
+                                  >
                                     {node.type}
                                   </span>
                                 </div>
-
-                                <div className="flex items-center justify-between text-[11px] text-muted-foreground font-mono">
-                                  <span className="truncate max-w-[170px]" title={`${node.server}:${node.port}`}>
-                                    {node.server || '0.0.0.0'}:{node.port || 1080}
+                                <div className="flex items-center justify-between text-xs text-muted-foreground font-mono">
+                                  <span className="truncate">
+                                    {node.server}:{node.port}
                                   </span>
-                                  <div className="flex items-center gap-1">
-                                    {node.tls && (
-                                      <span className="px-1 rounded bg-green-500/10 text-green-400 text-[9px] font-sans">
-                                        TLS
-                                      </span>
-                                    )}
+                                  <div className="flex items-center gap-1 shrink-0">
                                     {node.realityPublicKey && (
-                                      <span className="px-1 rounded bg-cyan-500/10 text-cyan-400 text-[9px] font-sans">
-                                        Reality
-                                      </span>
+                                      <span className="text-cyan-500 font-sans">Reality</span>
                                     )}
-                                    {node.udp && (
-                                      <span className="px-1 rounded bg-blue-500/10 text-blue-400 text-[9px] font-sans">
-                                        UDP
-                                      </span>
-                                    )}
-                                    {node.dialerProxy && (
-                                      <span
-                                        className="px-1 rounded bg-amber-500/10 text-amber-400 text-[9px] font-sans flex items-center gap-0.5"
-                                        title={`前置代理: ${node.dialerProxy}`}
-                                      >
-                                        <Icon name="ri-links-line text-[9px]" /> {node.dialerProxy}
-                                      </span>
+                                    {!node.realityPublicKey && node.tls && (
+                                      <span className="text-success font-sans">TLS</span>
                                     )}
                                   </div>
                                 </div>
@@ -506,21 +675,143 @@ export const ProvidersPage: React.FC = () => {
                       </div>
                     )
                   })()
+                ) : isMerged ? (
+                  (() => {
+                    const mergeCfg: MergeProviderConfig = {
+                      ...DEFAULT_MERGE_CONFIG,
+                      ...(p.mergeConfig || {})
+                    }
+                    const selectedSourceIds = new Set(p.mergeSourceIds || [])
+
+                    return (
+                      <div className="flex flex-col gap-4 p-4 rounded-xl border border-emerald-500/25 bg-emerald-500/5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-foreground">
+                            选择要合并的子订阅源 (已选 {selectedSourceIds.size} 个)
+                          </span>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            icon="ri-eye-line"
+                            loading={previewLoadingId === p.id}
+                            onClick={() => handlePreviewMerged(p)}
+                          >
+                            预览合并结果
+                          </Button>
+                        </div>
+
+                        {mergeableSources.length === 0 ? (
+                          <div className="text-xs text-muted-foreground py-3">
+                            请先添加至少两个外部订阅或手动节点源
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {mergeableSources.map(src => {
+                              const checked = selectedSourceIds.has(src.id)
+                              const srcTraffic = parseTrafficInfo(src.lastTrafficInfo)
+                              return (
+                                <label
+                                  key={src.id}
+                                  className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                                    checked
+                                      ? 'border-primary bg-primary/10'
+                                      : 'border-border bg-card hover:bg-muted/40'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleMergeSource(p.id, src.id)}
+                                    className="mt-0.5"
+                                  />
+                                  <div className="flex flex-col min-w-0 gap-0.5">
+                                    <span className="text-xs font-semibold text-foreground truncate">
+                                      {src.name}
+                                    </span>
+                                    <span className="text-xs font-mono text-muted-foreground truncate">
+                                      {src.autoDisabled
+                                        ? '流量耗尽已停用'
+                                        : srcTraffic
+                                        ? `剩余 ${srcTraffic.remainingStr}`
+                                        : src.providerType === 'custom'
+                                        ? '手动节点'
+                                        : '外部订阅'}
+                                    </span>
+                                  </div>
+                                </label>
+                              )
+                            })}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-xs font-semibold text-muted-foreground">节点去重策略</label>
+                            <Select
+                              value={mergeCfg.dedupeStrategy}
+                              onChange={val =>
+                                updateMergeConfig(p.id, {
+                                  dedupeStrategy: val as MergeProviderConfig['dedupeStrategy']
+                                })
+                              }
+                              options={[
+                                { value: 'server_port_type', label: '按协议与地址端口去重 (推荐合并相同订阅)' },
+                                { value: 'name', label: '按节点名称去重' },
+                                { value: 'none', label: '保留全部节点 (不合并去重)' }
+                              ]}
+                              size="sm"
+                            />
+                          </div>
+
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-xs font-semibold text-muted-foreground">重名处理方式</label>
+                            <Select
+                              value={mergeCfg.renameStrategy}
+                              onChange={val =>
+                                updateMergeConfig(p.id, {
+                                  renameStrategy: val as MergeProviderConfig['renameStrategy']
+                                })
+                              }
+                              options={[
+                                { value: 'prefix_on_conflict', label: '仅重名时添加来源前缀' },
+                                { value: 'always_prefix', label: '所有节点添加来源前缀' },
+                                { value: 'suffix_index', label: '重名时添加数字序号' }
+                              ]}
+                              size="sm"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-6">
+                          <Switch
+                            checked={mergeCfg.skipExhaustedSources !== false}
+                            onChange={val => updateMergeConfig(p.id, { skipExhaustedSources: val })}
+                            label="自动跳过流量耗尽或已到期子源"
+                          />
+                          <Switch
+                            checked={mergeCfg.aggregateTraffic !== false}
+                            onChange={val => updateMergeConfig(p.id, { aggregateTraffic: val })}
+                            label="汇总子源总流量至响应头"
+                          />
+                        </div>
+                      </div>
+                    )
+                  })()
                 ) : (
-                  <div className="flex flex-col gap-4 p-4 rounded-xl border border-border bg-muted/10">
+                  <div className="flex flex-col gap-3.5 p-3.5 rounded-xl border border-border bg-muted/10">
                     <Input
-                      label="外部机场订阅直链 (URL)"
+                      label="订阅直链 (URL)"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       value={p.url || ''}
                       placeholder="https://example.com/api/v1/client/subscribe?token=xxx"
                       onChange={e => handleUpdateProvider(p.id, { url: e.target.value })}
                     />
 
-                    {/* 隐藏真实订阅 URL 模式 */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       <div className="flex flex-col gap-1.5">
-                        <label className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
-                          <Icon name="ri-shield-keyhole-line text-primary" /> 隐藏真实订阅 URL 模式
-                        </label>
+                        <label className="text-xs font-semibold text-muted-foreground">分发模式</label>
                         <Select
                           value={p.urlMode || 'direct'}
                           onChange={val =>
@@ -529,37 +820,61 @@ export const ProvidersPage: React.FC = () => {
                             })
                           }
                           options={[
-                            { value: 'direct', label: '直接暴露真实 URL (客户端直连)' },
-                            { value: 'proxy', label: 'Worker 代理拉取 (隐藏真实订阅)' },
-                            { value: 'redirect', label: '客户端 302 跳转 (防扫伪装)' }
+                            { value: 'direct', label: '直连暴露原始 URL' },
+                            { value: 'proxy', label: 'Worker 代理中转' },
+                            { value: 'redirect', label: '302 跳转伪装' }
                           ]}
                           size="sm"
                         />
                       </div>
 
                       {p.urlMode === 'proxy' && (
-                        <div className="flex flex-col justify-center gap-1 p-3 rounded-lg bg-card border border-card-border">
+                        <div className="flex items-center px-3 py-2 rounded-lg bg-card border border-card-border">
                           <Switch
                             checked={!!p.useCustomProxy}
                             onChange={c => handleUpdateProvider(p.id, { useCustomProxy: c })}
-                            label="通过自定义请求代理拉取订阅 (Request Proxy)"
+                            label={hasGlobalProxy ? '走自定义请求代理模板' : '走请求代理模板 (未配置将直连)'}
                           />
-                          <span className="text-[10px] text-muted-foreground ml-6">
-                            {hasGlobalProxy
-                              ? '开启后将通过顶栏「代理配置」中的模板地址拉取该节点源'
-                              : '⚠️ 尚未在顶栏「代理配置」中配置代理模板，开启后将回退为 Worker 直连拉取'}
-                          </span>
                         </div>
+                      )}
+                    </div>
+
+                    {/* 流量耗尽自动停用与恢复配置 */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-border/60 items-center">
+                      <Switch
+                        checked={Boolean(p.autoDisableOnExhaust)}
+                        onChange={c =>
+                          handleUpdateProvider(p.id, {
+                            autoDisableOnExhaust: c,
+                            autoDisabled: c ? p.autoDisabled : false,
+                            autoDisabledReason: c ? p.autoDisabledReason : null
+                          })
+                        }
+                        label="流量用尽自动关闭，恢复后自动打开"
+                      />
+
+                      {p.autoDisableOnExhaust && (
+                        <Input
+                          type="number"
+                          min={0}
+                          label="保留流量阈值 (MB，0 表示沿用全局)"
+                          value={p.trafficThresholdMb ?? 0}
+                          onChange={e =>
+                            handleUpdateProvider(p.id, {
+                              trafficThresholdMb: Math.max(0, parseInt(e.target.value, 10) || 0)
+                            })
+                          }
+                        />
                       )}
                     </div>
                   </div>
                 )}
 
                 {/* 间隔与健康检查 */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <Input
                     type="number"
-                    label="客户端更新间隔 (Interval 秒)"
+                    label="客户端更新间隔 (秒)"
                     value={p.interval || 36000}
                     onChange={e =>
                       handleUpdateProvider(p.id, {
@@ -575,15 +890,15 @@ export const ProvidersPage: React.FC = () => {
                         handleUpdateProvider(p.id, { healthCheckEnable: val === 'true' })
                       }
                       options={[
-                        { value: 'true', label: '启用 (true)' },
-                        { value: 'false', label: '禁用 (false)' }
+                        { value: 'true', label: '启用' },
+                        { value: 'false', label: '禁用' }
                       ]}
-                      size="md"
+                      size="sm"
                     />
                   </div>
                   <Input
                     type="number"
-                    label="检查间隔 (Check Interval 秒)"
+                    label="检查间隔 (秒)"
                     value={p.healthCheckInterval || 36000}
                     onChange={e =>
                       handleUpdateProvider(p.id, {
@@ -598,7 +913,7 @@ export const ProvidersPage: React.FC = () => {
         </div>
       )}
 
-      {/* 伪装手动节点可视化配置 Modal */}
+      {/* 手动节点可视化配置弹窗 */}
       {activeModalProvider && (
         <ManualNodeModal
           isOpen={!!activeModalProvider}
@@ -607,10 +922,65 @@ export const ProvidersPage: React.FC = () => {
           initialYaml={activeModalProvider.customNodesYaml || ''}
           onSave={yaml => {
             handleUpdateProvider(activeModalProvider.id, { customNodesYaml: yaml })
-            success(`已更新「${activeModalProvider.name}」的节点配置`)
+            success(`已更新「${activeModalProvider.name}」节点，记得点击「保存资源池」持久化`)
           }}
         />
       )}
+
+      {/* 聚合合并结果预览弹窗 */}
+      <Modal
+        isOpen={!!mergedPreview}
+        onClose={() => setMergedPreview(null)}
+        title={
+          <div className="flex items-center gap-2 text-sm">
+            <Icon name="ri-git-merge-line text-primary" />
+            <span>聚合结果预览：{mergedPreview?.title}</span>
+          </div>
+        }
+        maxWidth="4xl"
+        footer={
+          <div className="flex items-center justify-between w-full">
+            <span className="text-xs font-mono text-muted-foreground">
+              有效源 {mergedPreview?.data.activeSourceCount || 0} 个，跳过{' '}
+              {mergedPreview?.data.skippedSourceCount || 0} 个，合并后共{' '}
+              {mergedPreview?.data.nodeCount || 0} 个节点
+            </span>
+            <Button variant="secondary" size="sm" onClick={() => setMergedPreview(null)}>
+              关闭
+            </Button>
+          </div>
+        }
+      >
+        {mergedPreview && (
+          <div className="flex flex-col gap-4">
+            {mergedPreview.data.sourceDetails.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {mergedPreview.data.sourceDetails.map(sd => (
+                  <div
+                    key={sd.id}
+                    className="p-2.5 rounded-lg border border-border bg-muted/20 flex items-center justify-between text-xs"
+                  >
+                    <span className="font-semibold text-foreground truncate">{sd.name}</span>
+                    <span
+                      className={`font-mono ${
+                        sd.status === 'ok'
+                          ? 'text-success'
+                          : sd.status === 'skipped_exhausted'
+                          ? 'text-amber-500'
+                          : 'text-danger'
+                      }`}
+                    >
+                      {sd.status === 'ok' ? `${sd.nodeCount} 节点` : sd.message || sd.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <YamlEditor value={mergedPreview.data.yaml} readOnly height="54vh" showLintStatus={false} />
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

@@ -4,6 +4,7 @@
 import { MiddlewareHandler } from 'hono'
 import { getCookie } from 'hono/cookie'
 import { hmacVerify } from '../services/crypto.js'
+import { getKv } from '../services/cache.js'
 import { AppContext } from '../types/env.js'
 
 export const COOKIE_NAME = 'auth_session'
@@ -26,8 +27,9 @@ export const authMiddleware: MiddlewareHandler<AppContext> = async (c, next) => 
     return c.json({ success: false, error: 'Invalid Session Signature' }, 401)
   }
 
-  if (c.env.SUBS_KV) {
-    const sessionData = await c.env.SUBS_KV.get(`session:${sessionId}`)
+  const kv = getKv(c.env)
+  if (kv) {
+    const sessionData = await kv.get(`session:${sessionId}`)
     if (!sessionData) {
       return c.json({ success: false, error: 'Session Expired' }, 401)
     }

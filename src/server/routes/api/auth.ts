@@ -5,6 +5,7 @@ import { Hono } from 'hono'
 import { setCookie, deleteCookie, getCookie } from 'hono/cookie'
 import { AppContext } from '../../types/env.js'
 import { hmacSign, hmacVerify, timingSafeEqual } from '../../services/crypto.js'
+import { getKv } from '../../services/cache.js'
 import { COOKIE_NAME, SESSION_TTL_SECONDS } from '../../middlewares/auth.js'
 
 export const authApi = new Hono<AppContext>()
@@ -23,19 +24,21 @@ authApi.post('/login', async (c) => {
   const sessionId = crypto.randomUUID()
   const signature = await hmacSign(sessionId, c.env.APP_SECRET || '')
   const signedCookieValue = `${sessionId}.${signature}`
+  const kv = getKv(c.env)
 
-  if (c.env.SUBS_KV) {
-    await c.env.SUBS_KV.put(
+  if (kv) {
+    await kv.put(
       `session:${sessionId}`,
       JSON.stringify({ createdAt: Date.now() }),
       { expirationTtl: SESSION_TTL_SECONDS }
     )
   }
 
+  const isHttps = c.req.url.startsWith('https://') || c.req.header('x-forwarded-proto') === 'https'
   setCookie(c, COOKIE_NAME, signedCookieValue, {
     path: '/',
     httpOnly: true,
-    secure: true,
+    secure: isHttps,
     sameSite: 'Strict',
     maxAge: SESSION_TTL_SECONDS
   })
@@ -48,16 +51,18 @@ authApi.post('/login', async (c) => {
  */
 authApi.post('/logout', async (c) => {
   const cookieVal = getCookie(c, COOKIE_NAME)
+  const kv = getKv(c.env)
   if (cookieVal && cookieVal.includes('.')) {
     const [sessionId] = cookieVal.split('.')
-    if (c.env.SUBS_KV) {
-      await c.env.SUBS_KV.delete(`session:${sessionId}`)
+    if (kv) {
+      await kv.delete(`session:${sessionId}`)
     }
   }
 
+  const isHttps = c.req.url.startsWith('https://') || c.req.header('x-forwarded-proto') === 'https'
   deleteCookie(c, COOKIE_NAME, {
     path: '/',
-    secure: true,
+    secure: isHttps,
     sameSite: 'Strict'
   })
 
@@ -83,8 +88,9 @@ authApi.get('/me', async (c) => {
     return c.json({ authenticated: false })
   }
 
-  if (c.env.SUBS_KV) {
-    const sessionData = await c.env.SUBS_KV.get(`session:${sessionId}`)
+  const kv = getKv(c.env)
+  if (kv) {
+    const sessionData = await kv.get(`session:${sessionId}`)
     if (!sessionData) {
       return c.json({ authenticated: false })
     }

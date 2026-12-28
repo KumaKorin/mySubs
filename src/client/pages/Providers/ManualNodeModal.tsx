@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react'
-import yaml from 'js-yaml'
 import { Modal } from '../../components/common/Modal'
 import { Button } from '../../components/common/Button'
 import { Input } from '../../components/common/Input'
@@ -7,7 +6,20 @@ import { Switch } from '../../components/common/Switch'
 import { Icon } from '../../components/common/Icon'
 import { Select } from '../../components/common/Select'
 import { YamlEditor } from '../../components/editor/YamlEditor'
-import { ManualNodeConfig, ManualNodeProtocol } from '../../types'
+import { useToast } from '../../components/common/Toast'
+import {
+  ManualNodeConfig,
+  ManualNodeProtocol,
+  ProxyNetwork,
+  DEFAULT_PORTS,
+  createDefaultNode,
+  nodesListToYaml,
+  yamlToNodesList,
+  parseProxyUris,
+  validateManualNode
+} from '../../../shared/manual-nodes'
+
+export { yamlToNodesList }
 
 interface ManualNodeModalProps {
   isOpen: boolean
@@ -18,203 +30,59 @@ interface ManualNodeModalProps {
 }
 
 const PROTOCOL_OPTIONS: { value: ManualNodeProtocol; label: string; icon: string }[] = [
-  { value: 'socks5', label: 'SOCKS5 代理', icon: 'ri-shuffle-line' },
-  { value: 'http', label: 'HTTP / HTTPS 代理', icon: 'ri-global-line' },
-  { value: 'ss', label: 'Shadowsocks (SS)', icon: 'ri-shield-keyhole-line' },
+  { value: 'socks5', label: 'SOCKS5', icon: 'ri-shuffle-line' },
+  { value: 'http', label: 'HTTP / HTTPS', icon: 'ri-global-line' },
+  { value: 'ss', label: 'Shadowsocks', icon: 'ri-shield-keyhole-line' },
   { value: 'vmess', label: 'VMess', icon: 'ri-server-line' },
-  { value: 'vless', label: 'VLESS (XTLS / Reality)', icon: 'ri-flashlight-line' },
+  { value: 'vless', label: 'VLESS', icon: 'ri-flashlight-line' },
   { value: 'trojan', label: 'Trojan', icon: 'ri-lock-line' },
-  { value: 'hysteria2', label: 'Hysteria2 (Hy2)', icon: 'ri-rocket-line' },
-  { value: 'tuic', label: 'TUIC (QUIC)', icon: 'ri-speed-up-line' }
+  { value: 'hysteria2', label: 'Hysteria2', icon: 'ri-rocket-line' },
+  { value: 'tuic', label: 'TUIC', icon: 'ri-speed-up-line' }
 ]
 
-const DEFAULT_PORTS: Record<ManualNodeProtocol, number> = {
-  socks5: 1080,
-  http: 8080,
-  ss: 8388,
-  vmess: 443,
-  vless: 443,
-  trojan: 443,
-  hysteria2: 443,
-  tuic: 443
-}
+const SS_CIPHER_OPTIONS = [
+  { value: 'aes-256-gcm', label: 'aes-256-gcm' },
+  { value: 'aes-128-gcm', label: 'aes-128-gcm' },
+  { value: 'aes-192-gcm', label: 'aes-192-gcm' },
+  { value: 'chacha20-ietf-poly1305', label: 'chacha20-ietf-poly1305' },
+  { value: 'xchacha20-ietf-poly1305', label: 'xchacha20-ietf-poly1305' },
+  { value: '2022-blake3-aes-128-gcm', label: '2022-blake3-aes-128-gcm' },
+  { value: '2022-blake3-aes-256-gcm', label: '2022-blake3-aes-256-gcm' },
+  { value: '2022-blake3-chacha20-poly1305', label: '2022-blake3-chacha20-poly1305' },
+  { value: 'aes-256-cfb', label: 'aes-256-cfb' },
+  { value: 'aes-128-cfb', label: 'aes-128-cfb' },
+  { value: 'chacha20-ietf', label: 'chacha20-ietf' },
+  { value: 'rc4-md5', label: 'rc4-md5' },
+  { value: 'none', label: 'none' }
+]
 
-// 将节点对象转为 Clash 节点 YAML 字典
-function configToClashProxy(node: ManualNodeConfig): Record<string, any> {
-  const p: Record<string, any> = {
-    name: node.name.trim() || '未命名节点',
-    type: node.type,
-    server: node.server.trim(),
-    port: Number(node.port) || DEFAULT_PORTS[node.type]
-  }
+const FINGERPRINT_OPTIONS = [
+  { value: '', label: '默认 (跟随全局)' },
+  { value: 'chrome', label: 'chrome' },
+  { value: 'firefox', label: 'firefox' },
+  { value: 'safari', label: 'safari' },
+  { value: 'ios', label: 'ios' },
+  { value: 'android', label: 'android' },
+  { value: 'edge', label: 'edge' },
+  { value: '360', label: '360' },
+  { value: 'qq', label: 'qq' },
+  { value: 'random', label: 'random' },
+  { value: 'randomized', label: 'randomized' }
+]
 
-  if (node.type === 'socks5' || node.type === 'http') {
-    if (node.username) p.username = node.username
-    if (node.password) p.password = node.password
-    if (node.tls) {
-      p.tls = true
-      if (node.skipCertVerify) p['skip-cert-verify'] = true
-    }
-    if (node.type === 'socks5') {
-      p.udp = node.udp !== false
-    }
-  } else if (node.type === 'ss') {
-    p.cipher = node.cipher || 'aes-256-gcm'
-    p.password = node.password || ''
-    p.udp = node.udp !== false
-  } else if (node.type === 'vmess') {
-    p.uuid = node.uuid || ''
-    p.alterId = Number(node.alterId) || 0
-    p.cipher = node.cipher || 'auto'
-    p.udp = node.udp !== false
-    p.tls = !!node.tls
-    if (node.tls && node.skipCertVerify) p['skip-cert-verify'] = true
-    if (node.servername) p.servername = node.servername
-    p.network = node.network || 'ws'
-    if (node.network === 'ws') {
-      p['ws-opts'] = {
-        path: node.wsPath || '/'
-      }
-    }
-  } else if (node.type === 'vless') {
-    p.uuid = node.uuid || ''
-    p.udp = true
-    p.tls = !!node.tls
-    if (node.flow && node.flow !== 'none') p.flow = node.flow
-    if (node.servername) p.servername = node.servername
-    p.network = node.network || 'tcp'
-    if (node.realityPublicKey) {
-      p['reality-opts'] = {
-        'public-key': node.realityPublicKey
-      }
-    }
-  } else if (node.type === 'trojan') {
-    p.password = node.password || ''
-    p.udp = node.udp !== false
-    if (node.sni) p.sni = node.sni
-    if (node.skipCertVerify) p['skip-cert-verify'] = true
-    p.network = node.network || 'tcp'
-  } else if (node.type === 'hysteria2') {
-    p.password = node.password || ''
-    if (node.sni) p.sni = node.sni
-    if (node.skipCertVerify) p['skip-cert-verify'] = true
-    if (node.up) p.up = node.up
-    if (node.down) p.down = node.down
-  } else if (node.type === 'tuic') {
-    p.uuid = node.uuid || ''
-    p.password = node.password || ''
-    if (node.sni) p.sni = node.sni
-    if (node.congestionController) p['congestion-controller'] = node.congestionController
-    if (node.skipCertVerify) p['skip-cert-verify'] = true
-  }
+const NETWORK_OPTIONS_FULL = [
+  { value: 'tcp', label: 'TCP' },
+  { value: 'ws', label: 'WebSocket (ws)' },
+  { value: 'grpc', label: 'gRPC' },
+  { value: 'h2', label: 'HTTP/2 (h2)' },
+  { value: 'http', label: 'HTTP' }
+]
 
-  // 链式代理与 Clash / Mihomo 扩展参数
-  if (node.dialerProxy && node.dialerProxy.trim()) {
-    p['dialer-proxy'] = node.dialerProxy.trim()
-  }
-  if (node.interfaceName && node.interfaceName.trim()) {
-    p['interface-name'] = node.interfaceName.trim()
-  }
-  if (node.routingMark !== undefined && node.routingMark !== '') {
-    p['routing-mark'] = Number(node.routingMark) || node.routingMark
-  }
-  if (node.tfo) {
-    p.tfo = true
-  }
-  if (node.mptcp) {
-    p.mptcp = true
-  }
-
-  // 自定义扩展 YAML 参数 (例如 client-fingerprint, smux, packet-encoding 等)
-  if (node.customFieldsYaml && node.customFieldsYaml.trim()) {
-    try {
-      const extraObj = yaml.load(node.customFieldsYaml)
-      if (extraObj && typeof extraObj === 'object' && !Array.isArray(extraObj)) {
-        Object.assign(p, extraObj)
-      }
-    } catch (e) {
-      console.warn('解析自定义节点 YAML 参数失败:', e)
-    }
-  }
-
-  return p
-}
-
-// 将节点列表转为 YAML 文本
-function nodesListToYaml(nodes: ManualNodeConfig[]): string {
-  if (nodes.length === 0) return 'proxies: []'
-  const proxies = nodes.map(configToClashProxy)
-  return yaml.dump({ proxies }, { indent: 2, lineWidth: -1 })
-}
-
-// 从 YAML 文本反向解析为节点列表
-export function yamlToNodesList(yamlText: string): ManualNodeConfig[] {
-  if (!yamlText || !yamlText.trim()) return []
-  try {
-    let raw = yaml.load(yamlText) as any
-    if (Array.isArray(raw)) {
-      raw = { proxies: raw }
-    }
-    if (!raw || !Array.isArray(raw.proxies)) return []
-
-    const KNOWN_PROPS = new Set([
-      'name', 'type', 'server', 'port', 'username', 'password', 'tls',
-      'skip-cert-verify', 'udp', 'cipher', 'uuid', 'alterId', 'network',
-      'flow', 'reality-opts', 'sni', 'servername', 'up', 'down',
-      'congestion-controller', 'ws-opts', 'dialer-proxy', 'interface-name',
-      'routing-mark', 'tfo', 'mptcp'
-    ])
-
-    return raw.proxies.map((p: any, idx: number) => {
-      const type = (p.type || 'socks5').toLowerCase() as ManualNodeProtocol
-
-      const remaining: Record<string, any> = {}
-      for (const [k, v] of Object.entries(p)) {
-        if (!KNOWN_PROPS.has(k)) {
-          remaining[k] = v
-        }
-      }
-      let customFieldsYaml = ''
-      if (Object.keys(remaining).length > 0) {
-        try {
-          customFieldsYaml = yaml.dump(remaining, { indent: 2, lineWidth: -1 }).trim()
-        } catch {}
-      }
-
-      return {
-        id: crypto.randomUUID(),
-        name: p.name || `节点-${idx + 1}`,
-        type: PROTOCOL_OPTIONS.some(o => o.value === type) ? type : 'socks5',
-        server: p.server || '',
-        port: p.port || DEFAULT_PORTS[type] || 1080,
-        username: p.username || '',
-        password: p.password || '',
-        tls: !!p.tls,
-        skipCertVerify: !!p['skip-cert-verify'],
-        udp: p.udp !== false,
-        cipher: p.cipher || '',
-        uuid: p.uuid || '',
-        alterId: p.alterId || 0,
-        network: p.network || 'ws',
-        flow: p.flow || '',
-        realityPublicKey: p['reality-opts']?.['public-key'] || '',
-        sni: p.sni || p.servername || '',
-        up: p.up || '',
-        down: p.down || '',
-        congestionController: p['congestion-controller'] || '',
-        wsPath: p['ws-opts']?.path || '/',
-        dialerProxy: p['dialer-proxy'] || '',
-        interfaceName: p['interface-name'] || '',
-        routingMark: p['routing-mark'] ?? '',
-        tfo: !!p.tfo,
-        mptcp: !!p.mptcp,
-        customFieldsYaml
-      }
-    })
-  } catch {
-    return []
-  }
-}
+const NETWORK_OPTIONS_TROJAN = [
+  { value: 'tcp', label: 'TCP (标准)' },
+  { value: 'ws', label: 'WebSocket (ws)' },
+  { value: 'grpc', label: 'gRPC' }
+]
 
 export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
   isOpen,
@@ -223,174 +91,269 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
   providerName,
   onSave
 }) => {
-  const [activeTab, setActiveTab] = useState<'visual' | 'yaml'>('visual')
+  const { success, error } = useToast()
+  const [activeTab, setActiveTab] = useState<'visual' | 'import' | 'yaml'>('visual')
   const [nodes, setNodes] = useState<ManualNodeConfig[]>([])
   const [yamlText, setYamlText] = useState('')
   const [selectedIndex, setSelectedIndex] = useState<number>(-1)
+  const [editingNode, setEditingNode] = useState<ManualNodeConfig>(() => createDefaultNode('socks5', '节点-1'))
+  const [isDirtyNode, setIsDirtyNode] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
+  const [importText, setImportText] = useState('')
 
-  // 当前编辑的节点
-  const [editingNode, setEditingNode] = useState<ManualNodeConfig>({
-    id: '',
-    name: '我的节点-1',
-    type: 'socks5',
-    server: '',
-    port: 1080,
-    udp: true
-  })
-
-  // 初始化加载
   useEffect(() => {
     if (isOpen) {
       const clean = (initialYaml || '').trim() || 'proxies: []'
       setYamlText(clean)
       const parsed = yamlToNodesList(clean)
       setNodes(parsed)
+      setFormError(null)
+      setImportText('')
+      setActiveTab('visual')
       if (parsed.length > 0) {
         setSelectedIndex(0)
         setEditingNode({ ...parsed[0] })
+        setIsDirtyNode(false)
       } else {
         setSelectedIndex(-1)
-        setEditingNode({
-          id: `node-${Date.now()}`,
-          name: '自建SOCKS5-01',
-          type: 'socks5',
-          server: '1.2.3.4',
-          port: 1080,
-          udp: true
-        })
+        setEditingNode(createDefaultNode('socks5', '节点-1'))
+        setIsDirtyNode(false)
       }
     }
   }, [isOpen, initialYaml])
 
-  // 切换 Tab 同步
-  const handleTabChange = (tab: 'visual' | 'yaml') => {
-    if (tab === 'yaml') {
-      // 从可视化生成 YAML
-      const generated = nodesListToYaml(nodes)
-      setYamlText(generated)
+  const patchEditing = (partial: Partial<ManualNodeConfig>) => {
+    setEditingNode(prev => ({ ...prev, ...partial }))
+    setIsDirtyNode(true)
+    if (formError) setFormError(null)
+  }
+
+  // 将当前编辑区同步进节点列表 (返回更新后的数组；若存在未通过校验的脏编辑则返回 null)
+  const commitCurrentEditingIfNeeded = (strict: boolean): ManualNodeConfig[] | null => {
+    if (!isDirtyNode && selectedIndex >= 0) {
+      return nodes
+    }
+    if (!isDirtyNode && selectedIndex === -1 && !editingNode.server.trim()) {
+      return nodes
+    }
+
+    const validationErr = validateManualNode(editingNode)
+    if (validationErr) {
+      if (strict) {
+        setFormError(validationErr)
+        error(validationErr)
+        return null
+      }
+      return nodes
+    }
+
+    let updated: ManualNodeConfig[]
+    if (selectedIndex >= 0 && selectedIndex < nodes.length) {
+      updated = [...nodes]
+      updated[selectedIndex] = { ...editingNode }
     } else {
-      // 从 YAML 解析回可视化
+      updated = [...nodes, { ...editingNode, id: editingNode.id || crypto.randomUUID() }]
+      setSelectedIndex(updated.length - 1)
+    }
+    setNodes(updated)
+    setYamlText(nodesListToYaml(updated))
+    setIsDirtyNode(false)
+    setFormError(null)
+    return updated
+  }
+
+  const handleTabChange = (tab: 'visual' | 'import' | 'yaml') => {
+    if (tab === activeTab) return
+
+    if (activeTab === 'visual') {
+      const latest = commitCurrentEditingIfNeeded(false) || nodes
+      setYamlText(nodesListToYaml(latest))
+    } else if (activeTab === 'yaml') {
       const parsed = yamlToNodesList(yamlText)
       setNodes(parsed)
       if (parsed.length > 0) {
         setSelectedIndex(0)
         setEditingNode({ ...parsed[0] })
+      } else {
+        setSelectedIndex(-1)
+        setEditingNode(createDefaultNode('socks5', '节点-1'))
       }
+      setIsDirtyNode(false)
     }
+
     setActiveTab(tab)
   }
 
-  // 保存当前编辑中的节点到 nodes 列表
   const handleApplyNodeChanges = () => {
-    if (!editingNode.name.trim()) {
-      alert('请填写节点名称')
-      return
-    }
-    if (!editingNode.server.trim()) {
-      alert('请填写节点服务器地址')
-      return
-    }
-
-    if (selectedIndex >= 0 && selectedIndex < nodes.length) {
-      const updated = [...nodes]
-      updated[selectedIndex] = { ...editingNode }
-      setNodes(updated)
-      setYamlText(nodesListToYaml(updated))
-    } else {
-      const updated = [...nodes, { ...editingNode, id: `node-${Date.now()}` }]
-      setNodes(updated)
-      setSelectedIndex(updated.length - 1)
-      setYamlText(nodesListToYaml(updated))
+    const updated = commitCurrentEditingIfNeeded(true)
+    if (updated) {
+      success(`已更新节点「${editingNode.name}」`)
     }
   }
 
-  // 新建空白节点
+  const handleSelectNode = (idx: number) => {
+    if (isDirtyNode) {
+      commitCurrentEditingIfNeeded(false)
+    }
+    const target = nodes[idx]
+    if (!target) return
+    setSelectedIndex(idx)
+    setEditingNode({ ...target })
+    setIsDirtyNode(false)
+    setFormError(null)
+  }
+
   const handleAddNewNode = () => {
-    const newNode: ManualNodeConfig = {
-      id: `node-${Date.now()}`,
-      name: `节点-${nodes.length + 1}`,
-      type: 'socks5',
-      server: '',
-      port: 1080,
-      udp: true,
-      dialerProxy: '',
-      customFieldsYaml: ''
+    if (isDirtyNode) {
+      commitCurrentEditingIfNeeded(false)
     }
-    setEditingNode(newNode)
+    const fresh = createDefaultNode('vless', `节点-${nodes.length + 1}`)
+    setEditingNode(fresh)
     setSelectedIndex(-1)
+    setIsDirtyNode(true)
+    setFormError(null)
   }
 
-  // 删除节点
+  const handleDuplicateNode = (idx: number) => {
+    const src = nodes[idx]
+    if (!src) return
+    const cloned: ManualNodeConfig = {
+      ...src,
+      id: crypto.randomUUID(),
+      name: `${src.name}-副本`
+    }
+    const updated = [...nodes, cloned]
+    setNodes(updated)
+    setYamlText(nodesListToYaml(updated))
+    setSelectedIndex(updated.length - 1)
+    setEditingNode({ ...cloned })
+    setIsDirtyNode(false)
+  }
+
   const handleDeleteNode = (idx: number) => {
     const updated = nodes.filter((_, i) => i !== idx)
     setNodes(updated)
     setYamlText(nodesListToYaml(updated))
     if (selectedIndex === idx) {
       if (updated.length > 0) {
-        setSelectedIndex(0)
-        setEditingNode({ ...updated[0] })
+        const nextIdx = Math.min(idx, updated.length - 1)
+        setSelectedIndex(nextIdx)
+        setEditingNode({ ...updated[nextIdx] })
+        setIsDirtyNode(false)
       } else {
-        handleAddNewNode()
+        setSelectedIndex(-1)
+        setEditingNode(createDefaultNode('socks5', '节点-1'))
+        setIsDirtyNode(false)
       }
     } else if (selectedIndex > idx) {
       setSelectedIndex(selectedIndex - 1)
     }
   }
 
-  // 协议切换更新默认端口
-  const handleProtocolChange = (type: ManualNodeProtocol) => {
+  const handleProtocolChange = (nextType: ManualNodeProtocol) => {
+    if (nextType === editingNode.type) return
+    const defaults = createDefaultNode(nextType, editingNode.name)
     setEditingNode(prev => ({
-      ...prev,
-      type,
-      port: DEFAULT_PORTS[type] || prev.port
+      ...defaults,
+      id: prev.id,
+      name: prev.name,
+      server: prev.server,
+      port: prev.port && prev.port !== DEFAULT_PORTS[prev.type] ? prev.port : DEFAULT_PORTS[nextType],
+      dialerProxy: prev.dialerProxy,
+      interfaceName: prev.interfaceName,
+      routingMark: prev.routingMark,
+      tfo: prev.tfo,
+      mptcp: prev.mptcp,
+      customFieldsYaml: prev.customFieldsYaml
     }))
+    setIsDirtyNode(true)
+    setFormError(null)
+  }
+
+  const handleImportLinks = () => {
+    if (!importText.trim()) {
+      error('请粘贴至少一条分享链接或节点配置')
+      return
+    }
+    const { nodes: parsedNodes, failedLines } = parseProxyUris(importText)
+    if (parsedNodes.length === 0) {
+      error('未识别到有效节点链接，请检查格式')
+      return
+    }
+
+    const updated = [...nodes, ...parsedNodes]
+    setNodes(updated)
+    setYamlText(nodesListToYaml(updated))
+    setSelectedIndex(updated.length - parsedNodes.length)
+    setEditingNode({ ...parsedNodes[0] })
+    setIsDirtyNode(false)
+    setImportText('')
+    setActiveTab('visual')
+
+    if (failedLines.length > 0) {
+      success(`已导入 ${parsedNodes.length} 个节点，跳过 ${failedLines.length} 行无效内容`)
+    } else {
+      success(`已成功解析导入 ${parsedNodes.length} 个节点`)
+    }
   }
 
   const handleFinalSave = () => {
     let finalYaml = yamlText
     if (activeTab === 'visual') {
+      // 若当前有正在编辑且已填写地址的节点，直接保存前自动校验并合并，避免改动丢失
+      if (isDirtyNode && (selectedIndex >= 0 || editingNode.server.trim())) {
+        const committed = commitCurrentEditingIfNeeded(true)
+        if (!committed) return
+        finalYaml = nodesListToYaml(committed)
+      } else {
+        finalYaml = nodesListToYaml(nodes)
+      }
+    } else if (activeTab === 'import') {
       finalYaml = nodesListToYaml(nodes)
     }
+
     onSave(finalYaml)
     onClose()
   }
+
+  const showTransportFields =
+    editingNode.type === 'vmess' || editingNode.type === 'vless' || editingNode.type === 'trojan'
 
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
       title={
-        <div className="flex items-center gap-2 font-mono text-sm">
+        <div className="flex items-center gap-2 text-sm">
           <Icon name="ri-cpu-line text-primary" />
-          <span>伪装手动节点源：{providerName || '未命名'}</span>
+          <span>手动节点池：{providerName || '未命名'}</span>
         </div>
       }
       maxWidth="6xl"
       footer={
-        <div className="flex items-center justify-between w-full">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => handleTabChange('visual')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
-                activeTab === 'visual'
-                  ? 'bg-primary/10 text-primary font-bold border border-primary/20'
-                  : 'text-muted-foreground hover:bg-muted'
-              }`}
-            >
-              <Icon name="ri-list-check-2" /> 可视化配置 ({nodes.length} 个节点)
-            </button>
-            <button
-              type="button"
-              onClick={() => handleTabChange('yaml')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
-                activeTab === 'yaml'
-                  ? 'bg-primary/10 text-primary font-bold border border-primary/20'
-                  : 'text-muted-foreground hover:bg-muted'
-              }`}
-            >
-              <Icon name="ri-code-s-slash-line" /> YAML 源码预览/编辑
-            </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+          <div role="tablist" aria-label="节点编辑模式" className="flex items-center gap-1">
+            {[
+              { id: 'visual' as const, label: `可视化 (${nodes.length})`, icon: 'ri-list-check-2' },
+              { id: 'import' as const, label: '链接导入', icon: 'ri-link' },
+              { id: 'yaml' as const, label: 'YAML 源码', icon: 'ri-code-s-slash-line' }
+            ].map(tab => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                onClick={() => handleTabChange(tab.id)}
+                className={`relative px-3 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
+                  activeTab === tab.id
+                    ? 'bg-primary/10 text-primary after:content-[""] after:absolute after:inset-x-2 after:bottom-0 after:border-b-2 after:border-primary'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                <Icon name={tab.icon} />
+                <span>{tab.label}</span>
+              </button>
+            ))}
           </div>
 
           <div className="flex items-center gap-2">
@@ -398,60 +361,102 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
               取消
             </Button>
             <Button variant="primary" size="sm" icon="ri-save-line" onClick={handleFinalSave}>
-              保存节点配置
+              应用并保存节点
             </Button>
           </div>
         </div>
       }
     >
-      {activeTab === 'yaml' ? (
+      {activeTab === 'yaml' && (
         <div className="flex flex-col gap-2">
-          <div className="text-xs text-muted-foreground">
-            可以在此直接查看并编辑 Clash 节点 YAML 源码，切换回「可视化配置」将自动解析同步：
-          </div>
           <YamlEditor value={yamlText} onChange={setYamlText} height="60vh" />
         </div>
-      ) : (
+      )}
+
+      {activeTab === 'import' && (
+        <div className="flex flex-col gap-3 h-[60vh]">
+          <div className="flex items-center justify-between">
+            <label htmlFor="manual-node-uri-import" className="text-xs font-semibold text-foreground">
+              粘贴节点分享链接、Base64 订阅内容或 Clash proxies YAML（支持每行一条批量导入）
+            </label>
+            <span className="text-xs text-muted-foreground font-mono">
+              vless / vmess / ss / trojan / hy2 / tuic / socks5 / http
+            </span>
+          </div>
+          <textarea
+            id="manual-node-uri-import"
+            value={importText}
+            onChange={e => setImportText(e.target.value)}
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            placeholder={`vless://uuid@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=xxx&sid=1234#Reality节点
+hy2://password@example.com:443?sni=example.com&insecure=1#Hy2节点
+tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
+            className="flex-1 w-full p-3 rounded-lg border border-card-border bg-muted/20 text-foreground font-mono text-xs focus:outline-none focus:ring-2 focus:ring-primary/40 resize-none"
+          />
+          <div className="flex justify-end">
+            <Button variant="primary" size="sm" icon="ri-download-2-line" onClick={handleImportLinks}>
+              解析并添加到节点列表
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'visual' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 h-[62vh]">
           {/* 左侧节点列表 */}
           <div className="lg:col-span-4 border-r border-border pr-4 flex flex-col gap-3 overflow-hidden">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-foreground">节点列表 ({nodes.length})</span>
-              <Button variant="secondary" size="sm" icon="ri-add-line" onClick={handleAddNewNode}>
-                添加节点
-              </Button>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-foreground">节点列表 ({nodes.length})</span>
+              <div className="flex items-center gap-1.5">
+                <Button variant="ghost" size="sm" icon="ri-link" onClick={() => handleTabChange('import')}>
+                  导入
+                </Button>
+                <Button variant="secondary" size="sm" icon="ri-add-line" onClick={handleAddNewNode}>
+                  新增
+                </Button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 pr-1">
               {nodes.length === 0 ? (
                 <div className="text-center py-12 text-xs text-muted-foreground">
-                  暂无节点，请点击上方「添加节点」
+                  暂无节点，点击上方新增或粘贴链接导入
                 </div>
               ) : (
                 nodes.map((n, idx) => (
                   <div
                     key={n.id || idx}
-                    onClick={() => {
-                      setSelectedIndex(idx)
-                      setEditingNode({ ...n })
-                    }}
-                    className={`group p-2.5 rounded-lg border text-left cursor-pointer transition-all flex items-center justify-between ${
+                    onClick={() => handleSelectNode(idx)}
+                    className={`group p-2.5 rounded-lg border text-left cursor-pointer transition-colors flex items-center justify-between ${
                       selectedIndex === idx
-                        ? 'border-primary bg-primary/5 shadow-xs'
-                        : 'border-card-border hover:bg-muted/40'
+                        ? 'border-primary bg-primary/10'
+                        : 'border-card-border hover:bg-muted/50'
                     }`}
                   >
                     <div className="flex flex-col min-w-0 pr-2">
-                      <span className="text-xs font-bold truncate text-foreground">{n.name}</span>
-                      <span className="text-[11px] font-mono text-muted-foreground truncate">
-                        <span className="uppercase text-primary font-bold mr-1">{n.type}</span>
+                      <span className="text-xs font-semibold truncate text-foreground">{n.name}</span>
+                      <span className="text-xs font-mono text-muted-foreground truncate">
+                        <span className="uppercase text-primary font-semibold mr-1.5">{n.type}</span>
                         {n.server}:{n.port}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
                       <button
                         type="button"
-                        onClick={(e) => {
+                        onClick={e => {
+                          e.stopPropagation()
+                          handleDuplicateNode(idx)
+                        }}
+                        className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted"
+                        title="复制节点"
+                      >
+                        <Icon name="ri-file-copy-line" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={e => {
                           e.stopPropagation()
                           handleDeleteNode(idx)
                         }}
@@ -467,76 +472,92 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
             </div>
           </div>
 
-          {/* 右侧节点表单配置 */}
+          {/* 右侧节点配置表单 */}
           <div className="lg:col-span-8 flex flex-col gap-4 overflow-y-auto pl-1 pr-2">
             <div className="flex items-center justify-between border-b border-border pb-2">
-              <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
                 <Icon name="ri-edit-line text-primary" />
-                {selectedIndex >= 0 ? `编辑节点 #${selectedIndex + 1}` : '新建手动节点'}
+                {selectedIndex >= 0 ? `编辑节点 #${selectedIndex + 1}` : '新建节点'}
+                {isDirtyNode && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 text-xs">未提交</span>
+                )}
               </span>
               <Button variant="primary" size="sm" icon="ri-check-line" onClick={handleApplyNodeChanges}>
-                {selectedIndex >= 0 ? '保存当前节点' : '确认添加'}
+                {selectedIndex >= 0 ? '更新节点' : '确认添加'}
               </Button>
             </div>
 
-            {/* 协议选择 Dropdown */}
+            {formError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-danger/10 border border-danger/30 text-danger text-xs flex items-center gap-2"
+              >
+                <Icon name="ri-error-warning-line" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            {/* 协议切换 */}
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-foreground">代理协议类型</label>
+              <span className="text-xs font-semibold text-muted-foreground">代理协议</span>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 {PROTOCOL_OPTIONS.map(opt => (
                   <button
                     key={opt.value}
                     type="button"
                     onClick={() => handleProtocolChange(opt.value)}
-                    className={`px-3 py-2 rounded-lg border text-left text-xs font-medium transition-all flex items-center gap-2 ${
+                    className={`px-2.5 py-2 rounded-lg border text-left text-xs font-medium transition-colors flex items-center gap-2 ${
                       editingNode.type === opt.value
-                        ? 'border-primary bg-primary/10 text-primary font-bold shadow-xs'
-                        : 'border-border text-muted-foreground hover:bg-muted'
+                        ? 'border-primary bg-primary/10 text-primary font-semibold'
+                        : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground'
                     }`}
                   >
-                    <Icon name={opt.icon} className="text-sm" />
+                    <Icon name={opt.icon} className="text-sm shrink-0" />
                     <span className="truncate">{opt.label}</span>
                   </button>
                 ))}
               </div>
             </div>
 
-            {/* 基础参数 */}
+            {/* 基础连接参数 */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Input
-                label="节点名称 (Clash 别名)"
-                placeholder="例如：自建-US-01"
+                label="节点名称"
+                placeholder="例如：US-Reality-01"
                 value={editingNode.name}
-                onChange={e => setEditingNode(prev => ({ ...prev, name: e.target.value }))}
+                onChange={e => patchEditing({ name: e.target.value })}
                 required
               />
               <div className="grid grid-cols-3 gap-2">
                 <div className="col-span-2">
                   <Input
-                    label="服务器 IP 或域名"
-                    placeholder="1.2.3.4 或 example.com"
+                    label="服务器地址"
+                    placeholder="IP 或域名"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     value={editingNode.server}
-                    onChange={e => setEditingNode(prev => ({ ...prev, server: e.target.value }))}
+                    onChange={e => patchEditing({ server: e.target.value })}
                     required
                   />
                 </div>
-                <div>
-                  <Input
-                    label="端口"
-                    type="number"
-                    value={editingNode.port}
-                    onChange={e => setEditingNode(prev => ({ ...prev, port: Number(e.target.value) || 0 }))}
-                    required
-                  />
-                </div>
+                <Input
+                  label="端口"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={editingNode.port}
+                  onChange={e => patchEditing({ port: Number(e.target.value) || 0 })}
+                  required
+                />
               </div>
             </div>
 
-            {/* 协议动态参数表单 */}
+            {/* 协议专属配置 */}
             <div className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
-              <span className="text-xs font-bold text-foreground uppercase tracking-wide flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-foreground uppercase tracking-wide flex items-center gap-1.5">
                 <Icon name="ri-settings-4-line text-primary" />
-                {editingNode.type} 协议专属配置
+                {editingNode.type} 参数
               </span>
 
               {/* SOCKS5 / HTTP */}
@@ -544,37 +565,40 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
                 <div className="flex flex-col gap-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <Input
-                      label="认证用户名 (可选)"
-                      placeholder="无密码留空"
+                      label="用户名 (可选)"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       value={editingNode.username || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, username: e.target.value }))}
+                      onChange={e => patchEditing({ username: e.target.value })}
                     />
                     <Input
-                      label="认证密码 (可选)"
+                      label="密码 (可选)"
                       type="password"
-                      placeholder="无密码留空"
                       value={editingNode.password || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, password: e.target.value }))}
+                      onChange={e => patchEditing({ password: e.target.value })}
                     />
                   </div>
-                  <div className="flex items-center gap-6 pt-1">
-                    <Switch
-                      checked={!!editingNode.tls}
-                      onChange={c => setEditingNode(prev => ({ ...prev, tls: c }))}
-                      label="开启 TLS 加密传输"
+                  {editingNode.tls && (
+                    <Input
+                      label="SNI 域名 (可选)"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={editingNode.sni || ''}
+                      onChange={e => patchEditing({ sni: e.target.value })}
                     />
+                  )}
+                  <div className="flex flex-wrap items-center gap-5 pt-1">
+                    <Switch checked={!!editingNode.tls} onChange={c => patchEditing({ tls: c })} label="开启 TLS" />
                     {editingNode.type === 'socks5' && (
-                      <Switch
-                        checked={editingNode.udp !== false}
-                        onChange={c => setEditingNode(prev => ({ ...prev, udp: c }))}
-                        label="启用 UDP 转发"
-                      />
+                      <Switch checked={editingNode.udp !== false} onChange={c => patchEditing({ udp: c })} label="UDP" />
                     )}
                     {editingNode.tls && (
                       <Switch
                         checked={!!editingNode.skipCertVerify}
-                        onChange={c => setEditingNode(prev => ({ ...prev, skipCertVerify: c }))}
-                        label="跳过证书校验 (skip-cert-verify)"
+                        onChange={c => patchEditing({ skipCertVerify: c })}
+                        label="跳过证书校验"
                       />
                     )}
                   </div>
@@ -585,35 +609,128 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
               {editingNode.type === 'ss' && (
                 <div className="flex flex-col gap-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="flex flex-col gap-1">
-                      <label className="text-xs font-medium text-foreground">加密算法 (cipher)</label>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">加密算法 (cipher)</label>
                       <Select
                         value={editingNode.cipher || 'aes-256-gcm'}
-                        onChange={val => setEditingNode(prev => ({ ...prev, cipher: val }))}
-                        options={[
-                          { value: 'aes-256-gcm', label: 'aes-256-gcm' },
-                          { value: 'aes-128-gcm', label: 'aes-128-gcm' },
-                          { value: 'chacha20-ietf-poly1305', label: 'chacha20-ietf-poly1305' },
-                          { value: '2022-blake3-aes-128-gcm', label: '2022-blake3-aes-128-gcm' },
-                          { value: '2022-blake3-aes-256-gcm', label: '2022-blake3-aes-256-gcm' }
-                        ]}
+                        onChange={val => patchEditing({ cipher: val })}
+                        options={SS_CIPHER_OPTIONS}
                         size="sm"
                       />
                     </div>
                     <Input
-                      label="SS 节点密码"
+                      label="密码"
                       type="password"
-                      placeholder="输入节点密码..."
                       value={editingNode.password || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, password: e.target.value }))}
+                      onChange={e => patchEditing({ password: e.target.value })}
                       required
                     />
                   </div>
-                  <div className="pt-1">
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">插件 (plugin)</label>
+                      <Select
+                        value={editingNode.plugin || ''}
+                        onChange={val => patchEditing({ plugin: val })}
+                        options={[
+                          { value: '', label: '无插件' },
+                          { value: 'obfs', label: 'obfs (simple-obfs)' },
+                          { value: 'v2ray-plugin', label: 'v2ray-plugin' },
+                          { value: 'shadow-tls', label: 'shadow-tls' },
+                          { value: 'restls', label: 'restls' }
+                        ]}
+                        size="sm"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">TLS 指纹 (client-fingerprint)</label>
+                      <Select
+                        value={editingNode.clientFingerprint || ''}
+                        onChange={val => patchEditing({ clientFingerprint: val })}
+                        options={FINGERPRINT_OPTIONS}
+                        size="sm"
+                      />
+                    </div>
+                  </div>
+
+                  {editingNode.plugin === 'obfs' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="flex flex-col gap-1.5">
+                        <label className="text-xs font-semibold text-muted-foreground">混淆模式 (mode)</label>
+                        <Select
+                          value={editingNode.pluginMode || 'http'}
+                          onChange={val => patchEditing({ pluginMode: val })}
+                          options={[
+                            { value: 'http', label: 'http' },
+                            { value: 'tls', label: 'tls' }
+                          ]}
+                          size="sm"
+                        />
+                      </div>
+                      <Input
+                        label="混淆域名 (host)"
+                        placeholder="bing.com"
+                        value={editingNode.pluginHost || ''}
+                        onChange={e => patchEditing({ pluginHost: e.target.value })}
+                      />
+                    </div>
+                  )}
+
+                  {editingNode.plugin === 'v2ray-plugin' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <Input
+                        label="Host"
+                        value={editingNode.pluginHost || ''}
+                        onChange={e => patchEditing({ pluginHost: e.target.value })}
+                      />
+                      <Input
+                        label="Path"
+                        placeholder="/"
+                        value={editingNode.pluginPath || ''}
+                        onChange={e => patchEditing({ pluginPath: e.target.value })}
+                      />
+                      <Switch
+                        checked={!!editingNode.pluginTls}
+                        onChange={c => patchEditing({ pluginTls: c })}
+                        label="插件开启 TLS"
+                      />
+                      <Switch
+                        checked={!!editingNode.skipCertVerify}
+                        onChange={c => patchEditing({ skipCertVerify: c })}
+                        label="跳过证书校验"
+                      />
+                    </div>
+                  )}
+
+                  {editingNode.plugin === 'shadow-tls' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <Input
+                        label="伪装域名 (host)"
+                        value={editingNode.pluginHost || ''}
+                        onChange={e => patchEditing({ pluginHost: e.target.value })}
+                      />
+                      <Input
+                        label="Shadow-TLS 密码"
+                        type="password"
+                        value={editingNode.pluginPassword || ''}
+                        onChange={e => patchEditing({ pluginPassword: e.target.value })}
+                      />
+                      <Input
+                        label="协议版本"
+                        type="number"
+                        value={editingNode.pluginVersion || '3'}
+                        onChange={e => patchEditing({ pluginVersion: e.target.value })}
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-5 pt-1">
+                    <Switch checked={editingNode.udp !== false} onChange={c => patchEditing({ udp: c })} label="UDP" />
                     <Switch
-                      checked={editingNode.udp !== false}
-                      onChange={c => setEditingNode(prev => ({ ...prev, udp: c }))}
-                      label="启用 UDP 转发"
+                      checked={!!editingNode.udpOverTcp}
+                      onChange={c => patchEditing({ udpOverTcp: c })}
+                      label="UDP over TCP"
                     />
                   </div>
                 </div>
@@ -622,74 +739,100 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
               {/* VMess */}
               {editingNode.type === 'vmess' && (
                 <div className="flex flex-col gap-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                     <div className="sm:col-span-2">
                       <Input
-                        label="用户 UUID"
-                        placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                        label="UUID"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         value={editingNode.uuid || ''}
-                        onChange={e => setEditingNode(prev => ({ ...prev, uuid: e.target.value }))}
+                        onChange={e => patchEditing({ uuid: e.target.value })}
                         required
                       />
                     </div>
-                    <div>
-                      <Input
-                        label="AlterId"
-                        type="number"
-                        value={editingNode.alterId || 0}
-                        onChange={e => setEditingNode(prev => ({ ...prev, alterId: Number(e.target.value) || 0 }))}
+                    <Input
+                      label="AlterId"
+                      type="number"
+                      value={editingNode.alterId || 0}
+                      onChange={e => patchEditing({ alterId: Number(e.target.value) || 0 })}
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">加密方式</label>
+                      <Select
+                        value={editingNode.cipher || 'auto'}
+                        onChange={val => patchEditing({ cipher: val })}
+                        options={[
+                          { value: 'auto', label: 'auto' },
+                          { value: 'aes-128-gcm', label: 'aes-128-gcm' },
+                          { value: 'chacha20-poly1305', label: 'chacha20-poly1305' },
+                          { value: 'zero', label: 'zero' },
+                          { value: 'none', label: 'none' }
+                        ]}
+                        size="sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">传输协议 (network)</label>
+                      <Select
+                        value={editingNode.network || 'tcp'}
+                        onChange={val => patchEditing({ network: val as ProxyNetwork })}
+                        options={NETWORK_OPTIONS_FULL}
+                        size="sm"
+                      />
+                    </div>
+                    <Input
+                      label="ServerName / SNI"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={editingNode.servername || ''}
+                      onChange={e => patchEditing({ servername: e.target.value, sni: e.target.value })}
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">TLS 指纹</label>
+                      <Select
+                        value={editingNode.clientFingerprint || ''}
+                        onChange={val => patchEditing({ clientFingerprint: val })}
+                        options={FINGERPRINT_OPTIONS}
+                        size="sm"
                       />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="flex flex-col gap-1">
-                      <label className="text-xs font-medium text-foreground">传输层协议 (network)</label>
+                    <Input
+                      label="ALPN (逗号分隔)"
+                      placeholder="h2,http/1.1"
+                      value={editingNode.alpn || ''}
+                      onChange={e => patchEditing({ alpn: e.target.value })}
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">Packet Encoding</label>
                       <Select
-                        value={editingNode.network || 'ws'}
-                        onChange={val => setEditingNode(prev => ({ ...prev, network: val as any }))}
+                        value={editingNode.packetEncoding || ''}
+                        onChange={val => patchEditing({ packetEncoding: val })}
                         options={[
-                          { value: 'ws', label: 'WebSocket (ws)' },
-                          { value: 'tcp', label: 'TCP' },
-                          { value: 'grpc', label: 'gRPC' },
-                          { value: 'h2', label: 'HTTP/2' }
+                          { value: '', label: '默认' },
+                          { value: 'xudp', label: 'xudp' },
+                          { value: 'packetaddr', label: 'packetaddr' }
                         ]}
                         size="sm"
                       />
                     </div>
-                    <Input
-                      label="SNI / ServerName (可选)"
-                      placeholder="example.com"
-                      value={editingNode.servername || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, servername: e.target.value }))}
-                    />
                   </div>
 
-                  {editingNode.network === 'ws' && (
-                    <Input
-                      label="WebSocket 路径 (Path)"
-                      placeholder="/ 或 /ws"
-                      value={editingNode.wsPath || '/'}
-                      onChange={e => setEditingNode(prev => ({ ...prev, wsPath: e.target.value }))}
-                    />
-                  )}
-
-                  <div className="flex items-center gap-6 pt-1">
-                    <Switch
-                      checked={!!editingNode.tls}
-                      onChange={c => setEditingNode(prev => ({ ...prev, tls: c }))}
-                      label="开启 TLS"
-                    />
-                    <Switch
-                      checked={editingNode.udp !== false}
-                      onChange={c => setEditingNode(prev => ({ ...prev, udp: c }))}
-                      label="开启 UDP"
-                    />
+                  <div className="flex flex-wrap items-center gap-5 pt-1">
+                    <Switch checked={!!editingNode.tls} onChange={c => patchEditing({ tls: c })} label="开启 TLS" />
+                    <Switch checked={editingNode.udp !== false} onChange={c => patchEditing({ udp: c })} label="UDP" />
                     {editingNode.tls && (
                       <Switch
                         checked={!!editingNode.skipCertVerify}
-                        onChange={c => setEditingNode(prev => ({ ...prev, skipCertVerify: c }))}
-                        label="跳过证书验证"
+                        onChange={c => patchEditing({ skipCertVerify: c })}
+                        label="跳过证书校验"
                       />
                     )}
                   </div>
@@ -699,47 +842,124 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
               {/* VLESS */}
               {editingNode.type === 'vless' && (
                 <div className="flex flex-col gap-3">
-                  <Input
-                    label="用户 UUID"
-                    placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                    value={editingNode.uuid || ''}
-                    onChange={e => setEditingNode(prev => ({ ...prev, uuid: e.target.value }))}
-                    required
-                  />
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="flex flex-col gap-1">
-                      <label className="text-xs font-medium text-foreground">流控 (flow)</label>
+                    <Input
+                      label="UUID"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={editingNode.uuid || ''}
+                      onChange={e => patchEditing({ uuid: e.target.value })}
+                      required
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">流控 (flow)</label>
                       <Select
-                        value={editingNode.flow || 'none'}
-                        onChange={val => setEditingNode(prev => ({ ...prev, flow: val }))}
+                        value={editingNode.flow || ''}
+                        onChange={val => patchEditing({ flow: val })}
                         options={[
-                          { value: 'none', label: '无 (None)' },
+                          { value: '', label: '无' },
                           { value: 'xtls-rprx-vision', label: 'xtls-rprx-vision' }
                         ]}
                         size="sm"
                       />
                     </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">传输协议 (network)</label>
+                      <Select
+                        value={editingNode.network || 'tcp'}
+                        onChange={val => patchEditing({ network: val as ProxyNetwork })}
+                        options={NETWORK_OPTIONS_FULL}
+                        size="sm"
+                      />
+                    </div>
                     <Input
-                      label="SNI / ServerName"
-                      placeholder="伪装域名例如：cloud.google.com"
+                      label="ServerName / SNI"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      placeholder="例如 www.microsoft.com"
                       value={editingNode.servername || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, servername: e.target.value }))}
+                      onChange={e => patchEditing({ servername: e.target.value, sni: e.target.value })}
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">TLS 指纹 (Reality 必填)</label>
+                      <Select
+                        value={editingNode.clientFingerprint || (editingNode.realityPublicKey ? 'chrome' : '')}
+                        onChange={val => patchEditing({ clientFingerprint: val })}
+                        options={FINGERPRINT_OPTIONS}
+                        size="sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Input
+                      label="Reality Public Key (pbk)"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      placeholder="留空则使用普通 TLS"
+                      value={editingNode.realityPublicKey || ''}
+                      onChange={e => {
+                        const pbk = e.target.value
+                        patchEditing({
+                          realityPublicKey: pbk,
+                          tls: pbk.trim() ? true : editingNode.tls,
+                          clientFingerprint: pbk.trim() && !editingNode.clientFingerprint ? 'chrome' : editingNode.clientFingerprint
+                        })
+                      }}
+                    />
+                    <Input
+                      label="Reality Short ID (sid)"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      placeholder="例如 01ab23cd"
+                      value={editingNode.realityShortId || ''}
+                      onChange={e => patchEditing({ realityShortId: e.target.value })}
                     />
                   </div>
 
-                  <Input
-                    label="Reality Public Key (公钥，如开启Reality)"
-                    placeholder="Reality public key 字符串"
-                    value={editingNode.realityPublicKey || ''}
-                    onChange={e => setEditingNode(prev => ({ ...prev, realityPublicKey: e.target.value }))}
-                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Input
+                      label="ALPN (逗号分隔)"
+                      placeholder="h2,http/1.1"
+                      value={editingNode.alpn || ''}
+                      onChange={e => patchEditing({ alpn: e.target.value })}
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">Packet Encoding</label>
+                      <Select
+                        value={editingNode.packetEncoding || ''}
+                        onChange={val => patchEditing({ packetEncoding: val })}
+                        options={[
+                          { value: '', label: '默认' },
+                          { value: 'xudp', label: 'xudp' },
+                          { value: 'packetaddr', label: 'packetaddr' }
+                        ]}
+                        size="sm"
+                      />
+                    </div>
+                  </div>
 
-                  <div className="flex items-center gap-6 pt-1">
+                  <div className="flex flex-wrap items-center gap-5 pt-1">
                     <Switch
-                      checked={editingNode.tls !== false}
-                      onChange={c => setEditingNode(prev => ({ ...prev, tls: c }))}
+                      checked={Boolean(editingNode.realityPublicKey?.trim()) || editingNode.tls !== false}
+                      onChange={c => patchEditing({ tls: c })}
                       label="开启 TLS / Reality"
                     />
+                    <Switch checked={editingNode.udp !== false} onChange={c => patchEditing({ udp: c })} label="UDP" />
+                    {!editingNode.realityPublicKey?.trim() && editingNode.tls !== false && (
+                      <Switch
+                        checked={!!editingNode.skipCertVerify}
+                        onChange={c => patchEditing({ skipCertVerify: c })}
+                        label="跳过证书校验"
+                      />
+                    )}
                   </div>
                 </div>
               )}
@@ -751,27 +971,50 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
                     <Input
                       label="Trojan 密码"
                       type="password"
-                      placeholder="节点密码"
                       value={editingNode.password || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, password: e.target.value }))}
+                      onChange={e => patchEditing({ password: e.target.value })}
                       required
                     />
                     <Input
-                      label="SNI 域名 (可选)"
-                      placeholder="留空默认使用服务器地址"
+                      label="SNI 域名"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       value={editingNode.sni || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, sni: e.target.value }))}
+                      onChange={e => patchEditing({ sni: e.target.value, servername: e.target.value })}
                     />
                   </div>
-                  <div className="flex items-center gap-6 pt-1">
-                    <Switch
-                      checked={editingNode.udp !== false}
-                      onChange={c => setEditingNode(prev => ({ ...prev, udp: c }))}
-                      label="开启 UDP"
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">传输协议 (network)</label>
+                      <Select
+                        value={editingNode.network || 'tcp'}
+                        onChange={val => patchEditing({ network: val as ProxyNetwork })}
+                        options={NETWORK_OPTIONS_TROJAN}
+                        size="sm"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">TLS 指纹</label>
+                      <Select
+                        value={editingNode.clientFingerprint || ''}
+                        onChange={val => patchEditing({ clientFingerprint: val })}
+                        options={FINGERPRINT_OPTIONS}
+                        size="sm"
+                      />
+                    </div>
+                    <Input
+                      label="ALPN (逗号分隔)"
+                      placeholder="h2,http/1.1"
+                      value={editingNode.alpn || ''}
+                      onChange={e => patchEditing({ alpn: e.target.value })}
                     />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-5 pt-1">
+                    <Switch checked={editingNode.udp !== false} onChange={c => patchEditing({ udp: c })} label="UDP" />
                     <Switch
                       checked={!!editingNode.skipCertVerify}
-                      onChange={c => setEditingNode(prev => ({ ...prev, skipCertVerify: c }))}
+                      onChange={c => patchEditing({ skipCertVerify: c })}
                       label="跳过证书校验"
                     />
                   </div>
@@ -783,39 +1026,81 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
                 <div className="flex flex-col gap-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <Input
-                      label="认证 Auth / Password"
+                      label="认证密码 (password)"
                       type="password"
-                      placeholder="Hy2 密码"
                       value={editingNode.password || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, password: e.target.value }))}
+                      onChange={e => patchEditing({ password: e.target.value })}
                       required
                     />
                     <Input
                       label="SNI 域名"
-                      placeholder="例如：hy2.example.com"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       value={editingNode.sni || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, sni: e.target.value }))}
+                      onChange={e => patchEditing({ sni: e.target.value })}
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <Input
+                      label="端口跳跃 (ports)"
+                      placeholder="如 20000-30000"
+                      value={editingNode.ports || ''}
+                      onChange={e => patchEditing({ ports: e.target.value })}
+                    />
+                    <Input
+                      label="上行速率 (up)"
+                      placeholder="如 50 Mbps"
+                      value={editingNode.up || ''}
+                      onChange={e => patchEditing({ up: e.target.value })}
+                    />
+                    <Input
+                      label="下行速率 (down)"
+                      placeholder="如 200 Mbps"
+                      value={editingNode.down || ''}
+                      onChange={e => patchEditing({ down: e.target.value })}
                     />
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">混淆 (obfs)</label>
+                      <Select
+                        value={editingNode.obfs || ''}
+                        onChange={val => patchEditing({ obfs: val })}
+                        options={[
+                          { value: '', label: '关闭' },
+                          { value: 'salamander', label: 'salamander' }
+                        ]}
+                        size="sm"
+                      />
+                    </div>
+                    {editingNode.obfs === 'salamander' && (
+                      <Input
+                        label="混淆密码 (obfs-password)"
+                        type="password"
+                        value={editingNode.obfsPassword || ''}
+                        onChange={e => patchEditing({ obfsPassword: e.target.value })}
+                      />
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <Input
-                      label="上行速率限制 (up，可选)"
-                      placeholder="例如：50 Mbps"
-                      value={editingNode.up || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, up: e.target.value }))}
+                      label="证书指纹 (fingerprint)"
+                      value={editingNode.fingerprint || ''}
+                      onChange={e => patchEditing({ fingerprint: e.target.value })}
                     />
                     <Input
-                      label="下行速率限制 (down，可选)"
-                      placeholder="例如：200 Mbps"
-                      value={editingNode.down || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, down: e.target.value }))}
+                      label="ALPN (逗号分隔)"
+                      placeholder="h3"
+                      value={editingNode.alpn || ''}
+                      onChange={e => patchEditing({ alpn: e.target.value })}
                     />
                   </div>
                   <div className="pt-1">
                     <Switch
                       checked={!!editingNode.skipCertVerify}
-                      onChange={c => setEditingNode(prev => ({ ...prev, skipCertVerify: c }))}
-                      label="跳过证书验证"
+                      onChange={c => patchEditing({ skipCertVerify: c })}
+                      label="跳过证书校验"
                     />
                   </div>
                 </div>
@@ -826,33 +1111,35 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
                 <div className="flex flex-col gap-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <Input
-                      label="UUID"
-                      placeholder="用户 UUID"
+                      label="UUID (TUIC v5)"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       value={editingNode.uuid || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, uuid: e.target.value }))}
+                      onChange={e => patchEditing({ uuid: e.target.value })}
                       required
                     />
                     <Input
-                      label="Password"
+                      label="Password (TUIC v5)"
                       type="password"
-                      placeholder="TUIC 密码"
                       value={editingNode.password || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, password: e.target.value }))}
-                      required
+                      onChange={e => patchEditing({ password: e.target.value })}
                     />
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <Input
                       label="SNI 域名"
-                      placeholder="例如：tuic.example.com"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       value={editingNode.sni || ''}
-                      onChange={e => setEditingNode(prev => ({ ...prev, sni: e.target.value }))}
+                      onChange={e => patchEditing({ sni: e.target.value })}
                     />
-                    <div className="flex flex-col gap-1">
-                      <label className="text-xs font-medium text-foreground">拥塞控制 (congestion-controller)</label>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">拥塞控制</label>
                       <Select
                         value={editingNode.congestionController || 'bbr'}
-                        onChange={val => setEditingNode(prev => ({ ...prev, congestionController: val }))}
+                        onChange={val => patchEditing({ congestionController: val })}
                         options={[
                           { value: 'bbr', label: 'bbr' },
                           { value: 'cubic', label: 'cubic' },
@@ -861,73 +1148,174 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
                         size="sm"
                       />
                     </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">UDP 中继模式</label>
+                      <Select
+                        value={editingNode.udpRelayMode || 'native'}
+                        onChange={val => patchEditing({ udpRelayMode: val })}
+                        options={[
+                          { value: 'native', label: 'native' },
+                          { value: 'quic', label: 'quic' }
+                        ]}
+                        size="sm"
+                      />
+                    </div>
                   </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Input
+                      label="ALPN (默认 h3)"
+                      placeholder="h3"
+                      value={editingNode.alpn || 'h3'}
+                      onChange={e => patchEditing({ alpn: e.target.value })}
+                    />
+                    <Input
+                      label="Token (仅 TUIC v4 可选)"
+                      type="password"
+                      value={editingNode.token || ''}
+                      onChange={e => patchEditing({ token: e.target.value })}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-5 pt-1">
+                    <Switch
+                      checked={!!editingNode.skipCertVerify}
+                      onChange={c => patchEditing({ skipCertVerify: c })}
+                      label="跳过证书校验"
+                    />
+                    <Switch
+                      checked={!!editingNode.reduceRtt}
+                      onChange={c => patchEditing({ reduceRtt: c })}
+                      label="Reduce RTT"
+                    />
+                    <Switch
+                      checked={!!editingNode.disableSni}
+                      onChange={c => patchEditing({ disableSni: c })}
+                      label="禁用 SNI"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* 传输层参数区 (WS / gRPC / H2 / HTTP) */}
+              {showTransportFields && editingNode.network === 'ws' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border/60">
+                  <Input
+                    label="WebSocket Path"
+                    placeholder="/"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={editingNode.wsPath || '/'}
+                    onChange={e => patchEditing({ wsPath: e.target.value })}
+                  />
+                  <Input
+                    label="WebSocket Host 请求头"
+                    placeholder="CDN 伪装域名"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={editingNode.wsHost || ''}
+                    onChange={e => patchEditing({ wsHost: e.target.value })}
+                  />
+                </div>
+              )}
+
+              {showTransportFields && editingNode.network === 'grpc' && (
+                <div className="pt-2 border-t border-border/60">
+                  <Input
+                    label="gRPC Service Name"
+                    placeholder="例如 grpc-service"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={editingNode.grpcServiceName || ''}
+                    onChange={e => patchEditing({ grpcServiceName: e.target.value })}
+                  />
+                </div>
+              )}
+
+              {showTransportFields && editingNode.network === 'h2' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border/60">
+                  <Input
+                    label="HTTP/2 Path"
+                    placeholder="/"
+                    value={editingNode.h2Path || '/'}
+                    onChange={e => patchEditing({ h2Path: e.target.value })}
+                  />
+                  <Input
+                    label="HTTP/2 Host (逗号分隔)"
+                    placeholder="example.com"
+                    value={editingNode.h2Host || ''}
+                    onChange={e => patchEditing({ h2Host: e.target.value })}
+                  />
+                </div>
+              )}
+
+              {showTransportFields && editingNode.network === 'http' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border/60">
+                  <Input
+                    label="HTTP Path (逗号分隔)"
+                    placeholder="/"
+                    value={editingNode.httpPath || '/'}
+                    onChange={e => patchEditing({ httpPath: e.target.value })}
+                  />
+                  <Input
+                    label="HTTP Host (逗号分隔)"
+                    placeholder="example.com"
+                    value={editingNode.httpHost || ''}
+                    onChange={e => patchEditing({ httpHost: e.target.value })}
+                  />
                 </div>
               )}
             </div>
 
-            {/* 高级与链式代理扩展配置 (dialer-proxy / 任意 YAML 字段) */}
+            {/* 链式代理与高级扩展 */}
             <div className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
-              <span className="text-xs font-bold text-foreground uppercase tracking-wide flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-foreground uppercase tracking-wide flex items-center gap-1.5">
                 <Icon name="ri-links-line text-primary" />
-                链式代理与 Clash / Mihomo 扩展参数 (dialer-proxy 等)
+                链式代理与高级参数
               </span>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <Input
-                  label="前置代理 / 链式代理 (dialer-proxy)"
-                  placeholder="如: 节点名 或 策略组名 (流量经由该代理发出)"
+                  label="前置代理 (dialer-proxy)"
+                  placeholder="节点名或策略组名"
                   value={editingNode.dialerProxy || ''}
-                  onChange={e => setEditingNode(prev => ({ ...prev, dialerProxy: e.target.value }))}
+                  onChange={e => patchEditing({ dialerProxy: e.target.value })}
                 />
                 <Input
-                  label="绑定指定网卡 (interface-name，可选)"
-                  placeholder="例如: eth0 或 wlan0"
+                  label="绑定网卡 (interface-name)"
+                  placeholder="例如 eth0"
                   value={editingNode.interfaceName || ''}
-                  onChange={e => setEditingNode(prev => ({ ...prev, interfaceName: e.target.value }))}
+                  onChange={e => patchEditing({ interfaceName: e.target.value })}
                 />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
                 <Input
-                  label="路由标记 (routing-mark，可选)"
-                  placeholder="例如: 666"
+                  label="路由标记 (routing-mark)"
+                  placeholder="例如 666"
                   value={editingNode.routingMark !== undefined ? String(editingNode.routingMark) : ''}
-                  onChange={e => setEditingNode(prev => ({ ...prev, routingMark: e.target.value }))}
+                  onChange={e => patchEditing({ routingMark: e.target.value })}
                 />
-                <div className="flex items-center gap-6 pt-5">
-                  <Switch
-                    checked={!!editingNode.tfo}
-                    onChange={c => setEditingNode(prev => ({ ...prev, tfo: c }))}
-                    label="TCP Fast Open (TFO)"
-                  />
-                  <Switch
-                    checked={!!editingNode.mptcp}
-                    onChange={c => setEditingNode(prev => ({ ...prev, mptcp: c }))}
-                    label="Multipath TCP (MPTCP)"
-                  />
+                <div className="flex flex-wrap items-center gap-5 pt-4">
+                  <Switch checked={!!editingNode.tfo} onChange={c => patchEditing({ tfo: c })} label="TFO" />
+                  <Switch checked={!!editingNode.mptcp} onChange={c => patchEditing({ mptcp: c })} label="MPTCP" />
                 </div>
               </div>
 
-              {/* 自定义附加 YAML 扩展字段 */}
-              <div className="flex flex-col gap-1.5 pt-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-foreground flex items-center gap-1">
-                    <Icon name="ri-code-line text-primary" /> 自定义扩展字段 (YAML 格式，任意 Clash / Mihomo 参数)
-                  </label>
-                  <span className="text-[10px] text-muted-foreground font-mono">
-                    自动合并到节点属性字典中
-                  </span>
-                </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="node-custom-fields-yaml" className="text-xs font-semibold text-muted-foreground">
+                  附加扩展 YAML 字段 (自动深度合并)
+                </label>
                 <textarea
-                  className="w-full h-24 p-2.5 rounded-lg border border-input bg-card text-foreground font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all resize-y"
-                  placeholder={`# 可直接书写任意扩展字段，保存时自动合并，例如:
-client-fingerprint: chrome
-smux:
-  enabled: true
-packet-encoding: xudp`}
+                  id="node-custom-fields-yaml"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  className="w-full h-20 p-2.5 rounded-lg border border-card-border bg-card text-foreground font-mono text-xs focus:outline-none focus:ring-2 focus:ring-primary/30 resize-y"
+                  placeholder={`smux:\n  enabled: true`}
                   value={editingNode.customFieldsYaml || ''}
-                  onChange={e => setEditingNode(prev => ({ ...prev, customFieldsYaml: e.target.value }))}
+                  onChange={e => patchEditing({ customFieldsYaml: e.target.value })}
                 />
               </div>
             </div>

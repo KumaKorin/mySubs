@@ -5,7 +5,7 @@ import { Hono } from 'hono'
 import { AppContext } from '../types/env.js'
 import { getProfileByToken } from '../services/cache.js'
 import { logRequest } from '../db/queries.js'
-import { extractClientInfo } from '../utils/http.js'
+import { extractClientInfo, fetchWithTimeout, filterProxyResponseHeaders } from '../utils/http.js'
 
 export const ghRoute = new Hono<AppContext>()
 
@@ -24,11 +24,16 @@ ghRoute.get('/', async (c) => {
     return c.text('Invalid subscription token or profile deleted', 403)
   }
 
-  // 安全域名校验: 仅允许 GitHub 相关资源 (raw.githubusercontent.com, github.com)
+  // 安全域名校验: 仅允许 GitHub 相关资源
   try {
     const parsed = new URL(targetUrl)
     const host = parsed.hostname.toLowerCase()
-    if (host !== 'raw.githubusercontent.com' && host !== 'github.com' && !host.endsWith('.github.com')) {
+    if (
+      host !== 'raw.githubusercontent.com' &&
+      host !== 'github.com' &&
+      !host.endsWith('.github.com') &&
+      !host.endsWith('.githubusercontent.com')
+    ) {
       return c.text('Target host is not allowed for github proxy', 403)
     }
   } catch {
@@ -36,13 +41,17 @@ ghRoute.get('/', async (c) => {
   }
 
   try {
-    const upstreamRes = await fetch(targetUrl, {
-      headers: {
-        'User-Agent': userAgent || 'Clash/1.18.0',
-        'Accept': '*/*'
+    const upstreamRes = await fetchWithTimeout(
+      targetUrl,
+      {
+        headers: {
+          'User-Agent': userAgent || 'Clash/1.18.0',
+          Accept: '*/*'
+        },
+        redirect: 'follow'
       },
-      redirect: 'follow'
-    })
+      15000
+    )
 
     const durationMs = Date.now() - reqStartTime
     c.executionCtx?.waitUntil(
@@ -59,7 +68,7 @@ ghRoute.get('/', async (c) => {
       })
     )
 
-    const responseHeaders = new Headers(upstreamRes.headers)
+    const responseHeaders = filterProxyResponseHeaders(upstreamRes.headers)
     responseHeaders.set('Access-Control-Allow-Origin', '*')
     responseHeaders.set('Cache-Control', 'public, max-age=86400')
 
@@ -67,7 +76,8 @@ ghRoute.get('/', async (c) => {
       status: upstreamRes.status,
       headers: responseHeaders
     })
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : 'Failed to fetch github resource'
     const durationMs = Date.now() - reqStartTime
     c.executionCtx?.waitUntil(
       logRequest(c.env.DB, {
@@ -80,9 +90,9 @@ ghRoute.get('/', async (c) => {
         user_agent: userAgent,
         status_code: 502,
         duration_ms: durationMs,
-        error_message: err.message || 'Failed to fetch github resource'
+        error_message: errMsg
       })
     )
-    return c.text(`Failed to fetch github resource: ${err.message || 'Unknown error'}`, 502)
+    return c.text(`Failed to fetch github resource: ${errMsg}`, 502)
   }
 })

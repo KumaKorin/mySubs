@@ -8,8 +8,8 @@ import {
   getGlobalBaseYaml,
   getProvidersByIds,
   getSystemSettings,
-  getSubCachedYaml,
-  setSubCachedYaml
+  getSubCachedEntry,
+  setSubCachedEntry
 } from '../services/cache.js'
 import { assembleFinalYaml } from '../services/yaml.js'
 import { logRequest } from '../db/queries.js'
@@ -38,13 +38,17 @@ subRoute.get('/', async (c) => {
   }
 
   try {
-    // 1. 优先从 KV 边缘缓存直出已组装的完整 Clash YAML (0 DB 读，0 CPU 消耗)
-    const cachedYaml = await getSubCachedYaml(queryToken, c.env)
-    if (cachedYaml) {
+    // 1. 优先从 KV 边缘缓存直出已组装的完整 Clash YAML (0 DB 读，0 CPU 消耗，保留文件名与 profile 审计信息)
+    const cachedEntry = await getSubCachedEntry(queryToken, c.env)
+    if (cachedEntry) {
       const durationMs = Date.now() - reqStartTime
       c.executionCtx?.waitUntil(
         logRequest(c.env.DB, {
           request_type: 'sub',
+          profile_id: cachedEntry.profileId || null,
+          profile_name: cachedEntry.profileName || null,
+          target_id: cachedEntry.profileId || null,
+          target_name: cachedEntry.profileName || null,
           client_ip: clientIp,
           client_country: clientCountry,
           user_agent: userAgent,
@@ -53,11 +57,12 @@ subRoute.get('/', async (c) => {
           user_info: 'X-Cache: HIT (KV 极速直出)'
         })
       )
-      return new Response(cachedYaml, {
+      const cachedFileName = `${cachedEntry.profileName || 'clash'}.yaml`
+      return new Response(cachedEntry.yaml, {
         status: 200,
         headers: {
           'Content-Type': 'text/yaml; charset=utf-8',
-          'Content-Disposition': `inline; filename="clash.yaml"`,
+          'Content-Disposition': `inline; filename="${encodeURIComponent(cachedFileName)}"`,
           'Profile-Update-Interval': '24',
           'X-Cache': 'HIT'
         }
@@ -99,13 +104,24 @@ subRoute.get('/', async (c) => {
     const finalYaml = assembleFinalYaml(baseYaml, activeProviders, {
       customBaseUrl: `${currentOrigin}${prefix}/provider/custom/{id}?token=${tokenParam}`,
       proxyBaseUrl: `${currentOrigin}${prefix}/provider/proxy/{id}?token=${tokenParam}`,
+      mergedBaseUrl: `${currentOrigin}${prefix}/provider/merged/{id}?token=${tokenParam}`,
       ghWorkerUrl: `${currentOrigin}${prefix}/gh-proxy?token=${tokenParam}`,
       settings,
       profile: targetProfile
     })
 
-    // 写入 KV 边缘极速缓存
-    c.executionCtx?.waitUntil(setSubCachedYaml(queryToken, finalYaml, c.env))
+    // 写入 KV 边缘极速缓存 (带 profile 元信息)
+    c.executionCtx?.waitUntil(
+      setSubCachedEntry(
+        queryToken,
+        {
+          yaml: finalYaml,
+          profileId: targetProfile.id,
+          profileName: targetProfile.name
+        },
+        c.env
+      )
+    )
 
     const durationMs = Date.now() - reqStartTime
     c.executionCtx?.waitUntil(
@@ -129,7 +145,8 @@ subRoute.get('/', async (c) => {
       headers: {
         'Content-Type': 'text/yaml; charset=utf-8',
         'Content-Disposition': `inline; filename="${encodeURIComponent(fileName)}"`,
-        'Profile-Update-Interval': '24'
+        'Profile-Update-Interval': '24',
+        'X-Cache': 'MISS'
       }
     })
   } catch (err: unknown) {

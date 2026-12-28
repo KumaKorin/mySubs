@@ -13,14 +13,15 @@ import {
   saveSystemSettings,
   warmUpAllToKv
 } from '../../services/cache.js'
-import { assembleFinalYaml } from '../../services/yaml.js'
-import { getPublicOrigin } from '../../utils/http.js'
+import { assembleFinalYaml, filterActiveProviders } from '../../services/yaml.js'
+import { fetchWithTimeout, getPublicOrigin } from '../../utils/http.js'
 import { SystemSettings } from '../../types/models.js'
 
 export const configApi = new Hono<AppContext>()
 
 /**
  * 获取全量后台数据 (SPA 初始化)
+ * 优化: 移除每次加载页面全量刷 KV 并清空 /sub 缓存的逻辑，改为纯只读加载
  */
 configApi.get('/data', async (c) => {
   const [globalBaseYaml, providersPool, profiles, settings] = await Promise.all([
@@ -29,9 +30,6 @@ configApi.get('/data', async (c) => {
     getProfiles(c.env),
     getSystemSettings(c.env)
   ])
-
-  // 后台自动异步触发 KV 全量热同步，确保 KV 永远填满 D1 最新数据
-  c.executionCtx?.waitUntil(warmUpAllToKv(c.env))
 
   const publicOrigin = getPublicOrigin(c)
   const prefix = c.get('entrancePrefix') || ''
@@ -63,7 +61,7 @@ configApi.post('/sync-kv', async (c) => {
 })
 
 /**
- * 获取与保存系统代理设置
+ * 获取与保存系统全局设置 (请求代理、GitHub 加速、流量自动巡检、日志保留)
  */
 configApi.get('/settings', async (c) => {
   const settings = await getSystemSettings(c.env)
@@ -91,17 +89,25 @@ configApi.post('/test-proxy', async (c) => {
   const startTime = Date.now()
 
   try {
-    const res = await fetch(testUrl, {
-      headers: { 'User-Agent': 'Clash/1.18.0' }
-    })
+    const res = await fetchWithTimeout(
+      testUrl,
+      {
+        headers: { 'User-Agent': 'Clash/1.18.0' }
+      },
+      10000
+    )
+    try {
+      await res.body?.cancel()
+    } catch {}
     const durationMs = Date.now() - startTime
     if (res.ok) {
       return c.json({ success: true, data: { status: res.status, durationMs } })
     } else {
       return c.json({ success: false, error: `代理服务返回状态码: ${res.status}` }, 400)
     }
-  } catch (err: any) {
-    return c.json({ success: false, error: `代理连接失败: ${err.message || '网络连接异常'}` }, 502)
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : '网络连接异常'
+    return c.json({ success: false, error: `代理连接失败: ${errMsg}` }, 502)
   }
 })
 
@@ -141,14 +147,16 @@ configApi.get('/preview', async (c) => {
     baseYaml = targetProfile.customBaseYaml || (await getGlobalBaseYaml(c.env))
   }
 
-  const activeProviders = await getProvidersByIds(targetProfile.enabledProviderIds || [], c.env)
+  const boundProviders = await getProvidersByIds(targetProfile.enabledProviderIds || [], c.env)
+  const { active, autoDisabled } = filterActiveProviders(boundProviders)
   const publicOrigin = getPublicOrigin(c)
   const prefix = c.get('entrancePrefix') || ''
   const tokenParam = encodeURIComponent(targetProfile.token || '')
 
-  const finalYaml = assembleFinalYaml(baseYaml, activeProviders, {
+  const finalYaml = assembleFinalYaml(baseYaml, boundProviders, {
     customBaseUrl: `${publicOrigin}${prefix}/provider/custom/{id}?token=${tokenParam}`,
     proxyBaseUrl: `${publicOrigin}${prefix}/provider/proxy/{id}?token=${tokenParam}`,
+    mergedBaseUrl: `${publicOrigin}${prefix}/provider/merged/{id}?token=${tokenParam}`,
     ghWorkerUrl: `${publicOrigin}${prefix}/gh-proxy?token=${tokenParam}`,
     settings,
     profile: targetProfile
@@ -159,10 +167,11 @@ configApi.get('/preview', async (c) => {
     data: {
       yaml: finalYaml,
       profileName: targetProfile.name,
-      providerCount: activeProviders.length
+      providerCount: active.length,
+      autoDisabledNames: autoDisabled.map(p => p.name)
     },
     yaml: finalYaml,
     profileName: targetProfile.name,
-    providerCount: activeProviders.length
+    providerCount: active.length
   })
 })

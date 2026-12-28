@@ -1,8 +1,10 @@
+import yaml from 'js-yaml'
 import { Profile, Provider, SystemSettings } from '../types/models.js'
 
 export interface YamlBuildOptions {
   customBaseUrl?: string
   proxyBaseUrl?: string
+  mergedBaseUrl?: string
   ghWorkerUrl?: string
   settings?: SystemSettings
   profile?: Profile
@@ -44,13 +46,11 @@ export function resolveEffectiveProviderSettings(
 } {
   const override = profile?.settings?.providerOverrides?.[provider.id]
 
-  // 1. urlMode: direct | proxy | redirect
   let urlMode: 'direct' | 'proxy' | 'redirect' = provider.urlMode || 'direct'
   if (override?.urlMode && override.urlMode !== 'default') {
     urlMode = override.urlMode
   }
 
-  // 2. useCustomProxy: boolean
   let useCustomProxy = Boolean(provider.useCustomProxy)
   if (override?.useCustomProxy === 'true') {
     useCustomProxy = true
@@ -62,29 +62,79 @@ export function resolveEffectiveProviderSettings(
 }
 
 /**
- * 将 Provider 实体数组转换为标准 Clash proxy-providers 节点文本
+ * 过滤掉已删除或因流量用尽/到期自动停用的 Provider
  */
-export function buildProxyProvidersYaml(
-  providers: Provider[],
-  options: YamlBuildOptions = {}
-): string {
-  if (!providers || providers.length === 0) {
-    return ''
+export function filterActiveProviders(providers: Provider[]): {
+  active: Provider[]
+  autoDisabled: Provider[]
+} {
+  const active: Provider[] = []
+  const autoDisabled: Provider[] = []
+
+  for (const p of providers || []) {
+    if (!p || !p.name || p.isDeleted) continue
+    if (p.providerType === 'external' && p.autoDisableOnExhaust && p.autoDisabled) {
+      autoDisabled.push(p)
+      continue
+    }
+    active.push(p)
   }
 
-  const { customBaseUrl = '', proxyBaseUrl = '', profile } = options
+  return { active, autoDisabled }
+}
+
+const YAML_RESERVED_SCALARS = new Set([
+  'true',
+  'false',
+  'null',
+  'yes',
+  'no',
+  'on',
+  'off',
+  'y',
+  'n',
+  '~'
+])
+
+/**
+ * 安全格式化 YAML 键名/标量字符串 (含特殊字符、空格、YAML 保留字或纯数字时自动加引号)
+ */
+function formatYamlScalar(value: string): string {
+  const trimmed = String(value ?? '').trim()
+  if (
+    trimmed &&
+    /^[a-zA-Z0-9_\-\u4e00-\u9fa5]+$/.test(trimmed) &&
+    !YAML_RESERVED_SCALARS.has(trimmed.toLowerCase()) &&
+    !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)
+  ) {
+    return trimmed
+  }
+  return JSON.stringify(trimmed)
+}
+
+/**
+ * 计算实际会被写入 proxy-providers 的有效条目与 YAML 文本
+ */
+function buildProxyProvidersResult(
+  providers: Provider[],
+  options: YamlBuildOptions = {}
+): { yamlText: string; activeNames: Set<string> } {
+  const { active } = filterActiveProviders(providers)
+  const activeNames = new Set<string>()
+  if (active.length === 0) {
+    return { yamlText: '', activeNames }
+  }
+
+  const { customBaseUrl = '', proxyBaseUrl = '', mergedBaseUrl = '', profile } = options
   const lines = ['proxy-providers:']
 
-  for (const p of providers) {
-    if (!p.name || p.isDeleted) continue
-
+  for (const p of active) {
     const interval = p.interval || 36000
     const healthCheckInterval = p.healthCheckInterval || 36000
     const healthCheckEnable = p.healthCheckEnable !== false
     const proxy = p.proxy || 'DIRECT'
     const type = p.type || 'http'
 
-    // 计算当前 Provider 在该 Profile 下生效的 urlMode
     const { urlMode } = resolveEffectiveProviderSettings(p, profile)
 
     let targetUrl = p.url
@@ -96,8 +146,15 @@ export function buildProxyProvidersYaml(
       } else {
         targetUrl = ''
       }
+    } else if (p.providerType === 'merged') {
+      if (mergedBaseUrl) {
+        targetUrl = mergedBaseUrl.includes('{id}')
+          ? mergedBaseUrl.replace('{id}', encodeURIComponent(p.id))
+          : `${mergedBaseUrl}${encodeURIComponent(p.id)}`
+      } else {
+        targetUrl = ''
+      }
     } else if (urlMode === 'proxy' || urlMode === 'redirect') {
-      // 隐藏真实订阅 URL (走 Worker 代理中转或 302 防扫描跳转)
       if (proxyBaseUrl) {
         targetUrl = proxyBaseUrl.includes('{id}')
           ? proxyBaseUrl.replace('{id}', encodeURIComponent(p.id))
@@ -107,17 +164,101 @@ export function buildProxyProvidersYaml(
 
     if (!targetUrl) continue
 
-    lines.push(`  ${p.name}:`)
-    lines.push(`    type: ${type}`)
+    const cleanName = p.name.trim()
+    activeNames.add(cleanName)
+    lines.push(`  ${formatYamlScalar(cleanName)}:`)
+    lines.push(`    type: ${formatYamlScalar(type)}`)
     lines.push(`    interval: ${interval}`)
     lines.push(`    health-check:`)
     lines.push(`      enable: ${healthCheckEnable}`)
     lines.push(`      interval: ${healthCheckInterval}`)
-    lines.push(`    proxy: ${proxy}`)
-    lines.push(`    url: "${targetUrl}"`)
+    lines.push(`    proxy: ${formatYamlScalar(proxy)}`)
+    lines.push(`    url: ${JSON.stringify(targetUrl)}`)
   }
 
-  return lines.join('\n')
+  return {
+    yamlText: activeNames.size > 0 ? lines.join('\n') : '',
+    activeNames
+  }
+}
+
+/**
+ * 将 Provider 实体数组转换为标准 Clash proxy-providers 节点文本
+ */
+export function buildProxyProvidersYaml(
+  providers: Provider[],
+  options: YamlBuildOptions = {}
+): string {
+  return buildProxyProvidersResult(providers, options).yamlText
+}
+
+/**
+ * 清理 Base YAML 中策略组对已停用/不存在 provider 的 use 引用，并对因此无可用成员的策略组自动兜底 DIRECT，
+ * 避免 Clash / Mihomo 因引用缺失 provider 或空策略组而拒绝加载配置。
+ */
+export function sanitizeProxyGroupProviderUses(
+  baseYaml: string,
+  activeProviderNames: Set<string>
+): string {
+  if (!baseYaml || !/\buse\s*:/m.test(baseYaml)) {
+    return baseYaml
+  }
+
+  try {
+    const doc = yaml.load(baseYaml) as Record<string, any> | null
+    if (!doc || typeof doc !== 'object' || !Array.isArray(doc['proxy-groups'])) {
+      return baseYaml
+    }
+
+    let modified = false
+    const sanitizedGroups = doc['proxy-groups'].map((group: any) => {
+      if (!group || typeof group !== 'object' || !Array.isArray(group.use)) {
+        return group
+      }
+
+      const filteredUse = group.use.filter((name: unknown) => {
+        const clean = typeof name === 'string' ? name.trim() : ''
+        return clean && activeProviderNames.has(clean)
+      })
+
+      if (filteredUse.length === group.use.length) {
+        return group
+      }
+
+      modified = true
+      const nextGroup = { ...group }
+      if (filteredUse.length > 0) {
+        nextGroup.use = filteredUse
+      } else {
+        delete nextGroup.use
+      }
+
+      // 检查移除 use 后该策略组是否仍具备至少一个可用成员来源；若完全为空则兜底加入 DIRECT
+      const hasIncludeAll = Boolean(
+        nextGroup['include-all'] ||
+          nextGroup['include-all-proxies'] ||
+          nextGroup['include-all-providers']
+      )
+      const hasRemainingUse = Array.isArray(nextGroup.use) && nextGroup.use.length > 0
+      const hasProxies = Array.isArray(nextGroup.proxies) && nextGroup.proxies.length > 0
+
+      if (!hasIncludeAll && !hasRemainingUse && !hasProxies) {
+        nextGroup.proxies = ['DIRECT']
+      }
+
+      return nextGroup
+    })
+
+    if (!modified) {
+      return baseYaml
+    }
+
+    doc['proxy-groups'] = sanitizedGroups
+    delete doc['proxy-providers']
+    return yaml.dump(doc, { indent: 2, lineWidth: -1, noRefs: true }).trim()
+  } catch {
+    return baseYaml
+  }
 }
 
 /**
@@ -134,14 +275,14 @@ export function applyGithubProxy(
   const ghRegex = /https?:\/\/(?:raw\.githubusercontent\.com|github\.com)\/[^\s"'\)]+/g
 
   if (mode === 'worker' && ghWorkerUrl) {
-    return yamlContent.replace(ghRegex, (match) => {
+    return yamlContent.replace(ghRegex, match => {
       const sep = ghWorkerUrl.includes('?') ? '&' : '?'
       return `${ghWorkerUrl}${sep}url=${encodeURIComponent(match)}`
     })
   }
 
   if (mode === 'proxy' && proxyUrlTemplate && proxyUrlTemplate.includes('{url}')) {
-    return yamlContent.replace(ghRegex, (match) => {
+    return yamlContent.replace(ghRegex, match => {
       return proxyUrlTemplate.replace('{url}', encodeURIComponent(match))
     })
   }
@@ -157,25 +298,26 @@ export function assembleFinalYaml(
   providers: Provider[],
   options: YamlBuildOptions = {}
 ): string {
-  const providersYaml = buildProxyProvidersYaml(providers, options)
+  const { yamlText: providersYaml, activeNames } = buildProxyProvidersResult(providers, options)
   let cleanBaseYaml = (baseYaml || '').trim()
 
-  // 1. 如果启用了 GitHub 规则集加速，处理 Base YAML 中的 GitHub 资源链接 (按 Profile 差分代理计算)
   const effectiveProxy = resolveEffectiveProfileProxy(options.profile, options.settings)
   const ghMode = effectiveProxy.githubProxyMode
   const proxyTemplate = effectiveProxy.proxyUrlTemplate
   cleanBaseYaml = applyGithubProxy(cleanBaseYaml, ghMode, options.ghWorkerUrl, proxyTemplate)
 
-  if (!providersYaml) {
-    return cleanBaseYaml
-  }
-
-  // 2. 如果 baseYaml 已经存在 proxy-providers 段落，则移除现有旧段落再重新注入
-  const regex = /^proxy-providers:\s*[\r\n]+(?:(?:\s+.*|[\r\n]+)*)(?=\r?\n[^\s#]|\s*$)/m
+  // 移除 baseYaml 中已有的 proxy-providers 段落 (兼容多行块与单行 proxy-providers: {} / null)
+  const regex = /^proxy-providers:[ \t]*(?:[^\r\n]*)?(?:[\r\n]+(?:[ \t]+.*|[\r\n]+)*)?(?=\r?\n[^\s#]|\s*$)/m
   if (regex.test(cleanBaseYaml)) {
     cleanBaseYaml = cleanBaseYaml.replace(regex, '').trim()
   }
 
-  // 拼接在头部
+  // 同步清理策略组中对已停用或不存在 provider 的 use 引用，确保配置可被 Clash/Mihomo 正常加载
+  cleanBaseYaml = sanitizeProxyGroupProviderUses(cleanBaseYaml, activeNames)
+
+  if (!providersYaml) {
+    return `${cleanBaseYaml}\n`
+  }
+
   return `${providersYaml}\n\n${cleanBaseYaml}\n`
 }

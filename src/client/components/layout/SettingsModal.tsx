@@ -2,6 +2,7 @@
 import { Modal } from '../common/Modal'
 import { Button } from '../common/Button'
 import { Input } from '../common/Input'
+import { Switch } from '../common/Switch'
 import { Icon } from '../common/Icon'
 import { apiRequest } from '../../services/api'
 import { useToast } from '../common/Toast'
@@ -19,14 +20,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
   const [proxyUrlTemplate, setProxyUrlTemplate] = useState('')
   const [githubProxyMode, setGithubProxyMode] = useState<'none' | 'worker' | 'proxy'>('none')
+  const [autoTrafficCheckEnabled, setAutoTrafficCheckEnabled] = useState(true)
+  const [defaultTrafficThresholdMb, setDefaultTrafficThresholdMb] = useState(0)
+  const [disableOnExpired, setDisableOnExpired] = useState(true)
+  const [logRetentionDays, setLogRetentionDays] = useState(30)
+
   const [testing, setTesting] = useState(false)
+  const [syncingKv, setSyncingKv] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testResult, setTestResult] = useState<{ success: boolean; msg: string } | null>(null)
 
   useEffect(() => {
     if (isOpen) {
-      setProxyUrlTemplate(data?.settings?.proxyUrlTemplate || '')
-      setGithubProxyMode(data?.settings?.githubProxyMode || 'none')
+      const s = data?.settings
+      setProxyUrlTemplate(s?.proxyUrlTemplate || '')
+      setGithubProxyMode(s?.githubProxyMode || 'none')
+      setAutoTrafficCheckEnabled(s?.autoTrafficCheckEnabled !== false)
+      setDefaultTrafficThresholdMb(Number(s?.defaultTrafficThresholdMb) || 0)
+      setDisableOnExpired(s?.disableOnExpired !== false)
+      setLogRetentionDays(s?.logRetentionDays === undefined ? 30 : Number(s.logRetentionDays))
       setTestResult(null)
     }
   }, [isOpen, data?.settings])
@@ -35,7 +47,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
   const handleTestProxy = async () => {
     if (!hasProxyConfigured) {
-      error('请输入合法的代理模板，必须包含 {url} 占位符')
+      error('代理模板必须包含 {url} 占位符')
       return
     }
 
@@ -49,14 +61,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
       if (res.success && res.data) {
         setTestResult({
           success: true,
-          msg: `代理测试成功！HTTP 状态码: ${res.data.status}，连通耗时: ${res.data.durationMs}ms`
+          msg: `连通正常，HTTP ${res.data.status}，耗时 ${res.data.durationMs}ms`
         })
         success('代理连通性测试通过')
       } else {
-        setTestResult({
-          success: false,
-          msg: res.error || '代理测试失败'
-        })
+        setTestResult({ success: false, msg: res.error || '代理测试失败' })
         error(res.error || '代理测试失败')
       }
     } finally {
@@ -64,11 +73,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     }
   }
 
+  const handleSyncKv = async () => {
+    setSyncingKv(true)
+    try {
+      const res = await apiRequest<{ providersCount: number; profilesCount: number }>('/api/config/sync-kv', {
+        method: 'POST'
+      })
+      if (res.success && res.data) {
+        success(`缓存已刷新：${res.data.providersCount} 个源，${res.data.profilesCount} 个配置`)
+      } else {
+        error(res.error || '同步失败')
+      }
+    } finally {
+      setSyncingKv(false)
+    }
+  }
+
   const handleSave = async () => {
-    // 限制：在没有配置 Proxy 代理的情况下，不允许设置 Proxy 代理
-    let actualGhMode = githubProxyMode
     if (githubProxyMode === 'proxy' && !hasProxyConfigured) {
-      error('尚未配置有效的请求代理模板，无法启用 Proxy 模式！')
+      error('请先填写有效的请求代理模板')
       return
     }
 
@@ -76,7 +99,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     try {
       const newSettings: SystemSettings = {
         proxyUrlTemplate: proxyUrlTemplate.trim(),
-        githubProxyMode: actualGhMode
+        githubProxyMode,
+        autoTrafficCheckEnabled,
+        defaultTrafficThresholdMb: Math.max(0, Number(defaultTrafficThresholdMb) || 0),
+        disableOnExpired,
+        logRetentionDays: Math.max(0, Number(logRetentionDays) || 0)
       }
       const res = await apiRequest('/api/config/settings', {
         method: 'POST',
@@ -84,7 +111,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
       })
       if (res.success) {
         setSettings(newSettings)
-        success('系统全局代理设置已保存并生效')
+        success('系统设置已保存')
         onClose()
       } else {
         error(res.error || '保存设置失败')
@@ -99,39 +126,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
       isOpen={isOpen}
       onClose={onClose}
       title={
-        <div className="flex items-center gap-2 font-mono text-sm">
+        <div className="flex items-center gap-2 text-sm">
           <Icon name="ri-settings-line text-primary" />
-          <span>全局请求代理与 GitHub 加速设置</span>
+          <span>系统设置</span>
         </div>
       }
-      maxWidth="xl"
+      maxWidth="2xl"
       footer={
-        <div className="flex justify-end items-center gap-2 w-full">
-          <Button variant="secondary" size="sm" onClick={onClose}>
-            取消
+        <div className="flex items-center justify-between gap-2 w-full">
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="ri-database-2-line"
+            loading={syncingKv}
+            onClick={handleSyncKv}
+          >
+            同步 D1 至 KV 缓存
           </Button>
-          <Button variant="primary" size="sm" icon="ri-save-line" loading={saving} onClick={handleSave}>
-            保存配置
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={onClose}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" icon="ri-save-line" loading={saving} onClick={handleSave}>
+              保存设置
+            </Button>
+          </div>
         </div>
       }
     >
-      <div className="flex flex-col gap-5 py-1">
+      <div className="flex flex-col gap-4 py-1">
         {/* 1. 请求代理配置 */}
-        <div className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
-              <Icon name="ri-server-line text-primary" /> 自定义请求代理服务 (Request Proxy)
-            </span>
-          </div>
-          <p className="text-[11px] text-muted-foreground leading-relaxed">
-            用于解决 Cloudflare Worker 无法直接访问自签名 IP 或套了 CF 盾的节点源。格式必须包含{' '}
-            <code className="bg-muted px-1.5 py-0.5 rounded text-primary font-mono">{'{url}'}</code> 占位符。
-          </p>
+        <section className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
+          <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+            <Icon name="ri-server-line text-primary" /> 请求代理模板 (包含 {'{url}'})
+          </span>
 
           <div className="flex items-center gap-2">
             <div className="flex-1">
               <Input
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 placeholder="https://proxy.example.com/secret?url={url}"
                 value={proxyUrlTemplate}
                 onChange={e => {
@@ -154,80 +189,85 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
           {testResult && (
             <div
-              className={`p-2.5 rounded-lg text-xs font-mono flex items-center gap-2 ${
+              className={`px-3 py-2 rounded-lg text-xs font-mono flex items-center gap-2 ${
                 testResult.success
-                  ? 'bg-success/10 text-success border border-success/20'
-                  : 'bg-danger/10 text-danger border border-danger/20'
+                  ? 'bg-success/10 text-success border border-success/25'
+                  : 'bg-danger/10 text-danger border border-danger/25'
               }`}
             >
               <Icon name={testResult.success ? 'ri-checkbox-circle-line' : 'ri-error-warning-line'} />
               <span>{testResult.msg}</span>
             </div>
           )}
-        </div>
+        </section>
 
-        {/* 2. GitHub 规则集加速代理 */}
-        <div className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
-          <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
-            <Icon name="ri-github-line text-primary" /> GitHub 规则集加速分发
+        {/* 2. GitHub 规则集加速 */}
+        <section className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
+          <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+            <Icon name="ri-github-line text-primary" /> GitHub 规则集加速模式
           </span>
-          <p className="text-[11px] text-muted-foreground leading-relaxed">
-            自动代理 Base YAML 中的 GitHub 规则集下载链接（raw.githubusercontent.com 与 github.com release）：
-          </p>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setGithubProxyMode('none')}
-              className={`p-3 rounded-lg border text-left flex flex-col gap-1 transition-all ${
-                githubProxyMode === 'none'
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground hover:bg-muted'
-              }`}
-            >
-              <span className="text-xs font-bold">关闭加速</span>
-              <span className="text-[10px] opacity-75">直连原始 GitHub 链接</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setGithubProxyMode('worker')}
-              className={`p-3 rounded-lg border text-left flex flex-col gap-1 transition-all ${
-                githubProxyMode === 'worker'
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground hover:bg-muted'
-              }`}
-            >
-              <span className="text-xs font-bold">Worker 代理</span>
-              <span className="text-[10px] opacity-75">由 Worker 自身中转加速</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={!hasProxyConfigured}
-              onClick={() => {
-                if (hasProxyConfigured) {
-                  setGithubProxyMode('proxy')
-                }
-              }}
-              className={`p-3 rounded-lg border text-left flex flex-col gap-1 transition-all ${
-                !hasProxyConfigured
-                  ? 'opacity-40 cursor-not-allowed border-border text-muted-foreground'
-                  : githubProxyMode === 'proxy'
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground hover:bg-muted'
-              }`}
-            >
-              <span className="text-xs font-bold flex items-center justify-between">
-                Proxy 代理
-                {!hasProxyConfigured && <span className="text-[9px] text-danger font-mono font-normal">未配置</span>}
-              </span>
-              <span className="text-[10px] opacity-75">
-                {!hasProxyConfigured ? '需先配置上方请求代理' : '使用自定义请求代理'}
-              </span>
-            </button>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {[
+              { value: 'none' as const, label: '关闭加速', disabled: false },
+              { value: 'worker' as const, label: 'Worker 中转', disabled: false },
+              { value: 'proxy' as const, label: '请求代理模板', disabled: !hasProxyConfigured }
+            ].map(opt => (
+              <button
+                key={opt.value}
+                type="button"
+                disabled={opt.disabled}
+                onClick={() => !opt.disabled && setGithubProxyMode(opt.value)}
+                className={`px-3 py-2.5 rounded-lg border text-left text-xs font-medium transition-colors ${
+                  opt.disabled
+                    ? 'opacity-40 cursor-not-allowed border-border text-muted-foreground'
+                    : githubProxyMode === opt.value
+                    ? 'border-primary bg-primary/10 text-primary font-semibold'
+                    : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
-        </div>
+        </section>
+
+        {/* 3. 流量巡检与自动启停策略 */}
+        <section className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
+          <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+            <Icon name="ri-radar-line text-primary" /> 流量自动巡检与停用 (Cron 每小时执行)
+          </span>
+
+          <div className="flex flex-wrap items-center gap-6">
+            <Switch
+              checked={autoTrafficCheckEnabled}
+              onChange={setAutoTrafficCheckEnabled}
+              label="启用定时流量巡检"
+            />
+            <Switch
+              checked={disableOnExpired}
+              onChange={setDisableOnExpired}
+              label="订阅到期时自动停用"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <Input
+              type="number"
+              min={0}
+              label="默认保留流量阈值 (MB)"
+              value={defaultTrafficThresholdMb}
+              onChange={e => setDefaultTrafficThresholdMb(Math.max(0, parseInt(e.target.value, 10) || 0))}
+            />
+            <Input
+              type="number"
+              min={0}
+              label="审计日志保留天数 (0 表示永久保留)"
+              value={logRetentionDays}
+              onChange={e => setLogRetentionDays(Math.max(0, parseInt(e.target.value, 10) || 0))}
+            />
+          </div>
+        </section>
       </div>
     </Modal>
   )

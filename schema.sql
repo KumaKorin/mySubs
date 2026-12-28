@@ -1,5 +1,5 @@
--- Cloudflare D1 Schema for mySubs v2.0
--- 1. 全局配置 (Base YAML 等)
+-- Cloudflare D1 Schema for mySubs v2.1
+-- 1. 全局配置 (Base YAML, 系统设置等)
 CREATE TABLE IF NOT EXISTS global_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -10,12 +10,23 @@ CREATE TABLE IF NOT EXISTS global_settings (
 CREATE TABLE IF NOT EXISTS providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    provider_type TEXT DEFAULT 'external',
+    url_mode TEXT DEFAULT 'direct',
+    use_custom_proxy INTEGER DEFAULT 0,
     type TEXT DEFAULT 'http',
     proxy TEXT DEFAULT 'DIRECT',
     url_encrypted TEXT NOT NULL,
+    custom_nodes_yaml TEXT DEFAULT '',
     interval INTEGER DEFAULT 36000,
     health_check_enable INTEGER DEFAULT 1,
     health_check_interval INTEGER DEFAULT 36000,
+    auto_disable_on_exhaust INTEGER DEFAULT 0,
+    traffic_threshold_mb INTEGER DEFAULT 0,
+    auto_disabled INTEGER DEFAULT 0,
+    auto_disabled_reason TEXT DEFAULT '',
+    auto_disabled_at TIMESTAMP,
+    merge_source_ids TEXT DEFAULT '[]',
+    merge_config_json TEXT DEFAULT '{}',
     last_status INTEGER,
     last_traffic_info TEXT,
     last_fetched_at TIMESTAMP,

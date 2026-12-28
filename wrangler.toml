@@ -25,3 +25,7 @@ id = "16108832d2984701ac2cdb257e2ef613"
 # APP_SECRET = " "
 SECURE_ENTRANCE = "/KorinSubs"
 # CDN_HEADER_NAME = "x-cdn-request-host"
+
+# 定时触发器: 每小时巡检已启用自动停用策略的订阅源流量并清理过期日志
+[triggers]
+crons = ["0 * * * *"]

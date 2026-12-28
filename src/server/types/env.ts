@@ -17,6 +17,22 @@ export interface Env {
   APP_SECRET?: string
   SECURE_ENTRANCE?: string
   CDN_HEADER_NAME?: string
+
+  // MIAOMC Passport OAuth 配置 (参考 MIAOMC-Server/passport-node-sdk v1.1.0+)
+  PASSPORT_APP_ID?: string
+  PASSPORT_APP_SECRET?: string
+  PASSPORT_BASE_URL?: string
+  PASSPORT_CALLBACK_URL?: string
+  PASSPORT_WHITELIST?: string
+}
+
+/**
+ * 当前已认证管理员信息
+ */
+export interface AuthUser {
+  authMethod: 'admin_token' | 'passport'
+  subjectId?: string
+  subjectType?: string
 }
 
 /**
@@ -25,6 +41,7 @@ export interface Env {
 export type AppVariables = {
   sessionId?: string
   entrancePrefix?: string
+  authUser?: AuthUser
 }
 
 export type AppContext = {

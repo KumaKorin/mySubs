@@ -8,14 +8,35 @@ export const StringListEditor: React.FC<{
   onChange: (next: string[]) => void
   placeholder?: string
   suggestions?: string[]
-}> = ({ label, values, onChange, placeholder = '输入后回车添加', suggestions }) => {
+  splitDelimiters?: boolean
+  commitOnBlur?: boolean
+}> = ({
+  label,
+  values,
+  onChange,
+  placeholder = '输入后回车添加',
+  suggestions,
+  splitDelimiters = false,
+  commitOnBlur = false
+}) => {
   const [draft, setDraft] = useState('')
 
   const handleAdd = (val?: string) => {
-    const text = (val ?? draft).trim()
-    if (!text) return
-    if (!values.includes(text)) {
-      onChange([...values, text])
+    const raw = (val ?? draft).trim()
+    if (!raw) return
+    const items = splitDelimiters
+      ? raw.split(/[,;\r\n]+/).map(s => s.trim()).filter(Boolean)
+      : [raw]
+    if (items.length > 0) {
+      const next = [...values]
+      let changed = false
+      for (const item of items) {
+        if (!next.includes(item)) {
+          next.push(item)
+          changed = true
+        }
+      }
+      if (changed) onChange(next)
     }
     if (val === undefined) setDraft('')
   }
@@ -30,11 +51,17 @@ export const StringListEditor: React.FC<{
       <div className="flex items-center gap-2">
         <input
           type="text"
+          aria-label={label}
           value={draft}
           autoCorrect="off"
           autoCapitalize="none"
           spellCheck={false}
           onChange={e => setDraft(e.target.value)}
+          onBlur={() => {
+            if (commitOnBlur && draft.trim()) {
+              handleAdd()
+            }
+          }}
           onKeyDown={e => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               e.preventDefault()

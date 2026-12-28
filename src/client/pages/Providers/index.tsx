@@ -86,6 +86,7 @@ export const ProvidersPage: React.FC = () => {
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({})
   const [mergedPreview, setMergedPreview] = useState<{ title: string; data: MergedPreviewData } | null>(null)
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null)
+  const [needsProfileSync, setNeedsProfileSync] = useState(false)
 
   const activeModalProvider = providers.find(p => p.id === activeModalProviderId) || null
 
@@ -293,6 +294,7 @@ export const ProvidersPage: React.FC = () => {
               : p
           )
       )
+      setNeedsProfileSync(true)
       success(`已移除「${name}」`)
     }
   }
@@ -342,8 +344,9 @@ export const ProvidersPage: React.FC = () => {
       })
 
       if (res.success) {
-        if (hadLegacyIds) {
+        if (hadLegacyIds || needsProfileSync) {
           await refreshData()
+          setNeedsProfileSync(false)
         } else if (res.data) {
           setProvidersPool(res.data)
         }

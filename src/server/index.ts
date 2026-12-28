@@ -16,6 +16,18 @@ import { providersApi } from './routes/api/providers.js'
 import { logsApi } from './routes/api/logs.js'
 import { statsApi } from './routes/api/stats.js'
 import { runTrafficSweep } from './services/traffic-monitor.js'
+import { getPublicOrigin } from './utils/http.js'
+
+/**
+ * 规范化 SECURE_ENTRANCE 前缀，将 "/" 归一为 "" 以防产生 //login 等协议相对跳转
+ */
+export function normalizeEntrancePrefix(raw?: string): string {
+  const trimmed = raw?.trim() || ''
+  if (!trimmed) return ''
+  let prefix = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  prefix = prefix.replace(/\/+$/, '')
+  return prefix === '/' ? '' : prefix
+}
 
 const app = new Hono<AppContext>()
 
@@ -24,20 +36,24 @@ app.use('*', logger())
 app.use(
   '*',
   cors({
-    origin: origin => origin || '*',
+    // 仅允许同源携带凭证跨域，阻止兄弟子域借助 SameSite=Lax 发起跨源敏感 API 调用
+    origin: (origin, c) => {
+      if (!origin) return ''
+      try {
+        const reqOrigin = new URL(c.req.url).origin
+        const pubOrigin = getPublicOrigin(c)
+        if (origin === reqOrigin || origin === pubOrigin) {
+          return origin
+        }
+      } catch {}
+      return ''
+    },
     credentials: true
   })
 )
 
 app.use('*', async (c, next) => {
-  const rawEntrance = c.env.SECURE_ENTRANCE?.trim()
-  let prefix = ''
-  if (rawEntrance) {
-    prefix = rawEntrance.startsWith('/') ? rawEntrance : `/${rawEntrance}`
-    if (prefix.endsWith('/') && prefix.length > 1) {
-      prefix = prefix.slice(0, -1)
-    }
-  }
+  const prefix = normalizeEntrancePrefix(c.env.SECURE_ENTRANCE)
   c.set('entrancePrefix', prefix)
   await next()
 })
@@ -105,15 +121,9 @@ app.onError((err, c) => {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
-    const rawEntrance = env.SECURE_ENTRANCE?.trim()
-    let prefix = ''
+    const prefix = normalizeEntrancePrefix(env.SECURE_ENTRANCE)
 
-    if (rawEntrance) {
-      prefix = rawEntrance.startsWith('/') ? rawEntrance : `/${rawEntrance}`
-      if (prefix.endsWith('/') && prefix.length > 1) {
-        prefix = prefix.slice(0, -1)
-      }
-
+    if (prefix) {
       if (url.pathname === prefix) {
         return Response.redirect(`${url.origin}${prefix}/${url.search}`, 301)
       }

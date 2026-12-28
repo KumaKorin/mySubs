@@ -48,6 +48,11 @@ export const ProfilesPage: React.FC = () => {
     [providersPool]
   )
 
+  const validProviderIds = useMemo(
+    () => new Set(providersPool.map(p => p.id)),
+    [providersPool]
+  )
+
   const updateCurrentProfile = (fields: Partial<Profile>) => {
     if (!currentProfile) return
     const updated = profiles.map(p => (p.id === currentProfile.id ? { ...p, ...fields } : p))
@@ -164,7 +169,7 @@ export const ProfilesPage: React.FC = () => {
 
   const toggleProvider = (providerId: string, enabled: boolean) => {
     if (!currentProfile) return
-    let ids = [...(currentProfile.enabledProviderIds || [])]
+    let ids = (currentProfile.enabledProviderIds || []).filter(id => validProviderIds.has(id))
     if (enabled) {
       if (!ids.includes(providerId)) ids.push(providerId)
     } else {
@@ -182,14 +187,20 @@ export const ProfilesPage: React.FC = () => {
       }
     }
 
+    const sanitizedProfiles = profiles.map(p => ({
+      ...p,
+      enabledProviderIds: (p.enabledProviderIds || []).filter(id => validProviderIds.has(id))
+    }))
+
     setSaving(true)
     try {
       const res = await apiRequest('/api/profiles', {
         method: 'POST',
-        body: JSON.stringify({ profiles })
+        body: JSON.stringify({ profiles: sanitizedProfiles })
       })
 
       if (res.success) {
+        setProfiles(sanitizedProfiles)
         success('Profile 配置已保存')
       } else {
         error(res.error || '保存失败')
@@ -210,7 +221,10 @@ export const ProfilesPage: React.FC = () => {
     )
   }
 
-  const enabledSet = new Set(currentProfile.enabledProviderIds || [])
+  // 仅统计资源池中仍然存在的有效 Provider，避免已删除源继续留在计数器中
+  const enabledSet = new Set(
+    (currentProfile.enabledProviderIds || []).filter(id => validProviderIds.has(id))
+  )
 
   return (
     <div className="flex flex-col gap-5">

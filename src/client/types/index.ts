@@ -21,6 +21,8 @@ export interface SystemSettings {
   defaultTrafficThresholdMb?: number
   disableOnExpired?: boolean
   logRetentionDays?: number
+  passportLoginEnabled?: boolean
+  passportWhitelist?: string[]
 }
 
 export interface ProfileProxySettings {
@@ -128,11 +130,21 @@ export interface TrafficCheckItemResult {
   error?: string
 }
 
+export interface AuthInfo {
+  authMethod: 'admin_token' | 'passport'
+  subjectId?: string
+  subjectType?: string
+  passportConfigured: boolean
+  passportCallbackUrl: string
+  passportEnvWhitelist: string[]
+}
+
 export interface AppData {
   globalBaseYaml: string
   providersPool: Provider[]
   profiles: Profile[]
   settings?: SystemSettings
+  authInfo?: AuthInfo
   publicOrigin: string
   prefix: string
   hasD1: boolean

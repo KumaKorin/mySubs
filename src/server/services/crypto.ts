@@ -125,9 +125,44 @@ export async function decryptAesGcm(encryptedString: string, secretKey: string):
 }
 
 /**
+ * AES-256-GCM 严格对称解密 (密钥为空、格式非法或解密失败时返回 null，绝不返回原始密文)
+ */
+export async function decryptAesGcmStrict(
+  encryptedString: string,
+  secretKey: string
+): Promise<string | null> {
+  if (!secretKey || !secretKey.trim()) return null
+  if (!encryptedString || !encryptedString.includes(':')) {
+    return null
+  }
+  try {
+    const colonIdx = encryptedString.indexOf(':')
+    const ivBase64 = encryptedString.slice(0, colonIdx)
+    const dataBase64 = encryptedString.slice(colonIdx + 1)
+    if (!ivBase64 || !dataBase64) return null
+    const iv = base64ToBuffer(ivBase64)
+    const data = base64ToBuffer(dataBase64)
+    const key = await getAesKey(secretKey)
+
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: iv as unknown as BufferSource },
+      key,
+      data as unknown as BufferSource
+    )
+
+    return u8ToStr(new Uint8Array(decrypted))
+  } catch {
+    return null
+  }
+}
+
+/**
  * HMAC-SHA256 数据签名
  */
 export async function hmacSign(message: string, secretKey: string): Promise<string> {
+  if (!secretKey || !secretKey.trim()) {
+    throw new Error('APP_SECRET is not configured')
+  }
   const key = await getHmacKey(secretKey)
   const signature = await crypto.subtle.sign('HMAC', key, strToU8(message) as unknown as BufferSource)
   return bufferToBase64(signature)
@@ -137,6 +172,7 @@ export async function hmacSign(message: string, secretKey: string): Promise<stri
  * HMAC-SHA256 签名验证 (常数时间比对)
  */
 export async function hmacVerify(message: string, signatureBase64: string, secretKey: string): Promise<boolean> {
+  if (!secretKey || !secretKey.trim() || !signatureBase64) return false
   try {
     const expectedSig = await hmacSign(message, secretKey)
     return timingSafeEqual(expectedSig, signatureBase64)

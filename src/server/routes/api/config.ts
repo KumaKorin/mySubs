@@ -11,11 +11,19 @@ import {
   getProvidersByIds,
   getSystemSettings,
   saveSystemSettings,
-  warmUpAllToKv
+  warmUpAllToKv,
+  getKv
 } from '../../services/cache.js'
 import { assembleFinalYaml, filterActiveProviders } from '../../services/yaml.js'
+import {
+  getEffectivePassportWhitelist,
+  isIdentityAllowedByWhitelist,
+  isPassportConfigured,
+  parseWhitelistEntries
+} from '../../services/passport.js'
+import { parseSessionRecord } from '../../middlewares/auth.js'
 import { fetchWithTimeout, getPublicOrigin } from '../../utils/http.js'
-import { SystemSettings } from '../../types/models.js'
+import { AuthInfo, SystemSettings } from '../../types/models.js'
 
 export const configApi = new Hono<AppContext>()
 
@@ -33,6 +41,16 @@ configApi.get('/data', async (c) => {
 
   const publicOrigin = getPublicOrigin(c)
   const prefix = c.get('entrancePrefix') || ''
+  const authUser = c.get('authUser')
+  const authInfo: AuthInfo = {
+    authMethod: authUser?.authMethod || 'admin_token',
+    subjectId: authUser?.subjectId,
+    subjectType: authUser?.subjectType,
+    passportConfigured: isPassportConfigured(c.env),
+    passportCallbackUrl:
+      c.env.PASSPORT_CALLBACK_URL?.trim() || `${publicOrigin}${prefix}/api/auth/passport/callback`,
+    passportEnvWhitelist: parseWhitelistEntries(c.env.PASSPORT_WHITELIST)
+  }
 
   return c.json({
     success: true,
@@ -41,6 +59,7 @@ configApi.get('/data', async (c) => {
       providersPool,
       profiles,
       settings,
+      authInfo,
       publicOrigin,
       prefix,
       hasD1: !!c.env.DB
@@ -69,9 +88,84 @@ configApi.get('/settings', async (c) => {
 })
 
 configApi.post('/settings', async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as SystemSettings
-  await saveSystemSettings(body, c.env)
-  return c.json({ success: true, data: body })
+  const body = (await c.req.json().catch(() => ({}))) as Partial<SystemSettings>
+  const existing = await getSystemSettings(c.env)
+
+  // 仅合并显式允许的设置字段，避免任意键注入
+  const nextSettings: SystemSettings = { ...existing }
+  if (typeof body.proxyUrlTemplate === 'string') {
+    nextSettings.proxyUrlTemplate = body.proxyUrlTemplate.trim()
+  }
+  if (
+    body.githubProxyMode === 'none' ||
+    body.githubProxyMode === 'worker' ||
+    body.githubProxyMode === 'proxy'
+  ) {
+    nextSettings.githubProxyMode = body.githubProxyMode
+  }
+  if (typeof body.autoTrafficCheckEnabled === 'boolean') {
+    nextSettings.autoTrafficCheckEnabled = body.autoTrafficCheckEnabled
+  }
+  if (body.defaultTrafficThresholdMb !== undefined) {
+    const n = Number(body.defaultTrafficThresholdMb)
+    nextSettings.defaultTrafficThresholdMb = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0
+  }
+  if (typeof body.disableOnExpired === 'boolean') {
+    nextSettings.disableOnExpired = body.disableOnExpired
+  }
+  if (body.logRetentionDays !== undefined) {
+    const n = Number(body.logRetentionDays)
+    nextSettings.logRetentionDays = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 30
+  }
+  if (typeof body.passportLoginEnabled === 'boolean') {
+    nextSettings.passportLoginEnabled = body.passportLoginEnabled
+  }
+  if (body.passportWhitelist !== undefined) {
+    nextSettings.passportWhitelist = parseWhitelistEntries(body.passportWhitelist)
+  }
+
+  // 防自锁保护：未配置 ADMIN_TOKEN 时，禁止关闭 Passport 登录或将当前 Passport 会话自身移出白名单
+  if (!c.env.ADMIN_TOKEN?.trim()) {
+    if (nextSettings.passportLoginEnabled === false) {
+      return c.json(
+        {
+          success: false,
+          error: '未配置 ADMIN_TOKEN 时禁止关闭 Passport 登录，避免后台锁死'
+        },
+        400
+      )
+    }
+
+    const authUser = c.get('authUser')
+    const sessionId = c.get('sessionId')
+    const kv = getKv(c.env)
+    if (authUser?.authMethod === 'passport' && sessionId && kv) {
+      const rawSession = await kv.get(`session:${sessionId}`)
+      const session = rawSession ? parseSessionRecord(rawSession) : null
+      if (session?.subjectId) {
+        const effectiveWhitelist = getEffectivePassportWhitelist(c.env, nextSettings)
+        const check = isIdentityAllowedByWhitelist(
+          {
+            subjectType: session.subjectType,
+            subjectId: session.subjectId
+          },
+          effectiveWhitelist.allEntries
+        )
+        if (!check.allowed) {
+          return c.json(
+            {
+              success: false,
+              error: '未配置 ADMIN_TOKEN 时禁止将当前登录账号移出管理员白名单，避免后台锁死'
+            },
+            400
+          )
+        }
+      }
+    }
+  }
+
+  await saveSystemSettings(nextSettings, c.env)
+  return c.json({ success: true, data: nextSettings })
 })
 
 /**

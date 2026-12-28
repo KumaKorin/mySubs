@@ -4,6 +4,7 @@ import { Button } from '../common/Button'
 import { Input } from '../common/Input'
 import { Switch } from '../common/Switch'
 import { Icon } from '../common/Icon'
+import { StringListEditor } from '../editor/config-sections/StringListEditor'
 import { apiRequest } from '../../services/api'
 import { useToast } from '../common/Toast'
 import { useAppData } from '../../context/DataContext'
@@ -24,6 +25,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
   const [defaultTrafficThresholdMb, setDefaultTrafficThresholdMb] = useState(0)
   const [disableOnExpired, setDisableOnExpired] = useState(true)
   const [logRetentionDays, setLogRetentionDays] = useState(30)
+  const [passportLoginEnabled, setPassportLoginEnabled] = useState(true)
+  const [passportWhitelist, setPassportWhitelist] = useState<string[]>([])
 
   const [testing, setTesting] = useState(false)
   const [syncingKv, setSyncingKv] = useState(false)
@@ -39,6 +42,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
       setDefaultTrafficThresholdMb(Number(s?.defaultTrafficThresholdMb) || 0)
       setDisableOnExpired(s?.disableOnExpired !== false)
       setLogRetentionDays(s?.logRetentionDays === undefined ? 30 : Number(s.logRetentionDays))
+      setPassportLoginEnabled(s?.passportLoginEnabled !== false)
+      setPassportWhitelist(Array.isArray(s?.passportWhitelist) ? s.passportWhitelist : [])
       setTestResult(null)
     }
   }, [isOpen, data?.settings])
@@ -103,14 +108,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
         autoTrafficCheckEnabled,
         defaultTrafficThresholdMb: Math.max(0, Number(defaultTrafficThresholdMb) || 0),
         disableOnExpired,
-        logRetentionDays: Math.max(0, Number(logRetentionDays) || 0)
+        logRetentionDays: Math.max(0, Number(logRetentionDays) || 0),
+        passportLoginEnabled,
+        passportWhitelist
       }
-      const res = await apiRequest('/api/config/settings', {
+      const res = await apiRequest<SystemSettings>('/api/config/settings', {
         method: 'POST',
         body: JSON.stringify(newSettings)
       })
       if (res.success) {
-        setSettings(newSettings)
+        setSettings(res.data || newSettings)
         success('系统设置已保存')
         onClose()
       } else {
@@ -267,6 +274,90 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
               onChange={e => setLogRetentionDays(Math.max(0, parseInt(e.target.value, 10) || 0))}
             />
           </div>
+        </section>
+
+        {/* 4. MIAOMC Passport 登录与管理员白名单 */}
+        <section className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+              <Icon name="ri-shield-user-line text-primary" /> MIAOMC Passport 登录与管理员白名单
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                data?.authInfo?.passportConfigured
+                  ? 'bg-success/10 text-success border-success/25'
+                  : 'bg-muted text-muted-foreground border-border'
+              }`}
+            >
+              {data?.authInfo?.passportConfigured ? '已配置密钥' : '未配置密钥'}
+            </span>
+          </div>
+
+          <Switch
+            checked={passportLoginEnabled}
+            onChange={setPassportLoginEnabled}
+            label="启用 MIAOMC Passport 登录"
+          />
+
+          {data?.authInfo?.passportCallbackUrl && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold text-muted-foreground">
+                开放平台回调地址 (callback_urls)
+              </span>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  aria-label="开放平台回调地址"
+                  value={data.authInfo.passportCallbackUrl}
+                  className="flex-1 bg-card border border-card-border rounded-lg px-3 py-1.5 text-xs font-mono text-muted-foreground select-all"
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  icon="ri-file-copy-line"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(data.authInfo!.passportCallbackUrl)
+                      success('回调地址已复制')
+                    } catch {
+                      error('复制回调地址失败，请手动复制')
+                    }
+                  }}
+                >
+                  复制
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {data?.authInfo?.passportEnvWhitelist && data.authInfo.passportEnvWhitelist.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold text-muted-foreground">
+                环境变量白名单 (PASSPORT_WHITELIST，只读合并生效)
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {data.authInfo.passportEnvWhitelist.map(entry => (
+                  <span
+                    key={entry}
+                    className="px-2 py-0.5 rounded-md bg-primary/10 border border-primary/25 text-xs font-mono text-primary"
+                  >
+                    {entry}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <StringListEditor
+            label="后台动态管理员白名单 (仅匹配 subject_id；默认 fail-closed，为空将拒绝所有 Passport 登录)"
+            values={passportWhitelist}
+            onChange={setPassportWhitelist}
+            splitDelimiters
+            commitOnBlur
+            placeholder="输入允许登录的 Passport subject_id（多个可用逗号或换行分隔）"
+          />
         </section>
       </div>
     </Modal>

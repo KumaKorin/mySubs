@@ -146,6 +146,12 @@ export const LogsPage: React.FC = () => {
         colorClass: 'bg-amber-500/10 text-amber-500 border border-amber-500/25'
       }
     }
+    if (reqType === 'auth') {
+      return {
+        label: '认证登录',
+        colorClass: 'bg-indigo-500/10 text-indigo-500 border border-indigo-500/25'
+      }
+    }
     return {
       label: log.request_type,
       colorClass: 'bg-muted text-muted-foreground border border-border'
@@ -215,7 +221,8 @@ export const LogsPage: React.FC = () => {
                 { value: 'provider-proxy', label: '代理订阅' },
                 { value: 'provider-merged', label: '聚合订阅' },
                 { value: 'cron-traffic', label: '流量巡检' },
-                { value: 'gh-proxy', label: 'GH 代理' }
+                { value: 'gh-proxy', label: 'GH 代理' },
+                { value: 'auth', label: '认证登录' }
               ]}
               size="sm"
               width="w-[140px]"
@@ -305,6 +312,11 @@ export const LogsPage: React.FC = () => {
                               {traffic}
                             </span>
                           )}
+                          {log.request_type === 'auth' && log.user_info && (
+                            <span className="px-1.5 py-0.5 rounded text-xs font-mono bg-muted text-muted-foreground">
+                              {log.user_info}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap font-mono text-muted-foreground">
@@ -313,9 +325,13 @@ export const LogsPage: React.FC = () => {
                       </td>
                       <td
                         className="py-2.5 px-3 max-w-xs truncate text-muted-foreground"
-                        title={log.error_message || log.user_agent || ''}
+                        title={log.error_message || log.user_info || log.user_agent || ''}
                       >
-                        {log.error_message || log.user_agent || '-'}
+                        {log.error_message ||
+                          (log.request_type === 'auth'
+                            ? [log.user_info, log.user_agent].filter(Boolean).join(' · ')
+                            : log.user_agent) ||
+                          '-'}
                       </td>
                     </tr>
                   )

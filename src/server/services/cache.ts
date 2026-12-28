@@ -513,27 +513,30 @@ export async function saveProvidersPool(providersArray: Provider[], env: Env): P
     return p
   })
 
-  // 同步修正 merged 源中的引用 ID 并级联同步 Profile
-  if (idMigrationMap.size > 0) {
-    for (const p of normalizedList) {
-      if (Array.isArray(p.mergeSourceIds)) {
-        p.mergeSourceIds = p.mergeSourceIds.map(id => idMigrationMap.get(id) || id)
-      }
+  // 同步修正 merged 源中的引用 ID 并级联清理已删除/迁移的 Provider ID
+  const activeIdSet = new Set(normalizedList.map(p => p.id))
+  for (const p of normalizedList) {
+    if (Array.isArray(p.mergeSourceIds)) {
+      p.mergeSourceIds = p.mergeSourceIds
+        .map(id => idMigrationMap.get(id) || id)
+        .filter(id => activeIdSet.has(id))
     }
+  }
 
+  const hasDeletedProviders = existingPool.some(oldP => !activeIdSet.has(oldP.id))
+
+  if (idMigrationMap.size > 0 || hasDeletedProviders) {
     try {
       const profiles = await getProfiles(env)
       let profileUpdated = false
       for (const prof of profiles) {
         if (Array.isArray(prof.enabledProviderIds)) {
-          let changed = false
-          const newIds = prof.enabledProviderIds.map(id => {
-            if (idMigrationMap.has(id)) {
-              changed = true
-              return idMigrationMap.get(id)!
-            }
-            return id
-          })
+          const newIds = prof.enabledProviderIds
+            .map(id => idMigrationMap.get(id) || id)
+            .filter(id => activeIdSet.has(id))
+          const changed =
+            newIds.length !== prof.enabledProviderIds.length ||
+            newIds.some((id, idx) => id !== prof.enabledProviderIds[idx])
           if (changed) {
             prof.enabledProviderIds = newIds
             profileUpdated = true
@@ -547,13 +550,19 @@ export async function saveProvidersPool(providersArray: Provider[], env: Env): P
               profileUpdated = true
             }
           }
+          for (const existingOverrideId of Object.keys(prof.settings.providerOverrides)) {
+            if (!activeIdSet.has(existingOverrideId)) {
+              delete prof.settings.providerOverrides[existingOverrideId]
+              profileUpdated = true
+            }
+          }
         }
       }
       if (profileUpdated) {
         await saveProfiles(profiles, env)
       }
     } catch (e) {
-      console.warn('Failed to cascade migrate provider IDs in profiles:', e)
+      console.warn('Failed to cascade migrate/prune provider IDs in profiles:', e)
     }
   }
 

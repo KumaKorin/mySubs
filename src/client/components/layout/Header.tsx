@@ -12,7 +12,7 @@ import { useToast } from '../common/Toast'
 
 export const Header: React.FC<{ prefix?: string }> = () => {
   const { theme, toggleTheme } = useTheme()
-  const { activeProfileId } = useAppData()
+  const { activeProfileId, data } = useAppData()
   const { success, error } = useToast()
   const navigate = useNavigate()
 
@@ -24,11 +24,15 @@ export const Header: React.FC<{ prefix?: string }> = () => {
   const [previewLoading, setPreviewLoading] = useState(false)
 
   const handleLogout = async () => {
-    await apiRequest('/api/auth/logout', { method: 'POST' })
-    success('已退出登录')
-    setTimeout(() => {
-      navigate('/login')
-    }, 300)
+    const res = await apiRequest('/api/auth/logout', { method: 'POST' })
+    if (res.success) {
+      success('已退出登录')
+      setTimeout(() => {
+        navigate('/login')
+      }, 300)
+    } else {
+      error(res.error || '退出登录失败')
+    }
   }
 
   const handleOpenPreview = async () => {
@@ -68,6 +72,16 @@ export const Header: React.FC<{ prefix?: string }> = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          {data?.authInfo?.authMethod === 'passport' && (
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/10 border border-primary/20 text-xs font-medium text-primary"
+              title={`Passport (${data.authInfo.subjectType || 'user'}): ${data.authInfo.subjectId || ''}`}
+            >
+              <Icon name="ri-shield-user-line" />
+              <span>Passport</span>
+            </span>
+          )}
+
           <Button
             variant="ghost"
             size="sm"

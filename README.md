@@ -150,6 +150,14 @@ npx wrangler d1 execute subs_db --remote --file=./schema.sql
 npx wrangler secret put ADMIN_TOKEN
 npx wrangler secret put APP_SECRET
 npx wrangler secret put SECURE_ENTRANCE
+
+# (可选) 启用 MIAOMC Passport OAuth 登录 (必须同时配置 APP_SECRET 与 SUBS_KV 绑定；在开放平台注册回调地址: https://<域名><SECURE_ENTRANCE>/api/auth/passport/callback)
+npx wrangler secret put PASSPORT_APP_ID
+npx wrangler secret put PASSPORT_APP_SECRET
+# 逗号/分号/换行分隔的初始管理员白名单（默认 fail-closed：合并后为空拒绝所有 Passport 登录）
+# 仅精确匹配 Passport 返回的不可变 subject_id
+npx wrangler secret put PASSPORT_WHITELIST
+# 可选覆盖: PASSPORT_BASE_URL (默认 https://passport.miaomc.cn/api/v1), PASSPORT_CALLBACK_URL (生产环境建议显式配置)
 ```
 
 ---
@@ -182,7 +190,7 @@ npm run deploy
 ## 🔒 使用指南
 
 ### 1. 访问后台控制面板
-打开 `https://<你的域名><SECURE_ENTRANCE>/`（例如 `https://my-subs.your-subdomain.workers.dev/secret_gate/`），输入 `ADMIN_TOKEN` 登录。
+打开 `https://<你的域名><SECURE_ENTRANCE>/`（例如 `https://my-subs.your-subdomain.workers.dev/secret_gate/`），若已配置并启用 **MIAOMC Passport**，登录页将优先展示 Passport 授权入口并将 `ADMIN_TOKEN` 折叠为降级登录项（管理员白名单仅精确匹配 `subject_id`，可在环境变量 `PASSPORT_WHITELIST` 与顶栏「系统设置 → MIAOMC Passport 登录与管理员白名单」中组合维护）。
 
 ### 2. 配置流量耗尽自动停用与恢复
 1. 在「Provider 资源池」中编辑目标外部订阅源，开启 **流量用尽自动关闭，恢复后自动打开**，按需填写保留流量阈值 (MB，设为 `0` 时沿用全局系统设置)。
@@ -223,7 +231,7 @@ mySubs/
 │   │   ├── constants/             # 默认 Base Clash/Mihomo 配置模板
 │   │   ├── middlewares/           # auth.ts (HMAC Cookie 鉴权)
 │   │   ├── routes/                # sub.ts, gh.ts, provider.ts 以及 api/ REST 控制器
-│   │   ├── services/              # yaml.ts, merger.ts, traffic-monitor.ts, cache.ts, crypto.ts
+│   │   ├── services/              # yaml.ts, merger.ts, traffic-monitor.ts, cache.ts, crypto.ts, passport.ts
 │   │   ├── db/                    # client.ts (D1 自动迁移), queries.ts (CRUD 与日志统计)
 │   │   ├── utils/                 # http.ts (客户端信息、超时 fetch、响应头过滤)
 │   │   └── types/                 # env.ts, models.ts
@@ -250,11 +258,15 @@ mySubs/
 | `<SECURE_ENTRANCE>/provider/proxy/:id` | `GET` | Token 校验 | 外部订阅源中转代理或 302 防扫描跳转（实时同步流量与启停状态） |
 | `<SECURE_ENTRANCE>/provider/merged/:id` | `GET` | Token 校验 | 下发多订阅聚合合并后的节点与汇总流量报头（支持 `?refresh=1` 强制刷新） |
 | `<SECURE_ENTRANCE>/gh-proxy` | `GET` | Token 校验 | GitHub 规则集代理加速分发 |
-| `<SECURE_ENTRANCE>/api/auth/login` | `POST` | 免登录 | 管理员登录并写入签名 Cookie |
-| `<SECURE_ENTRANCE>/api/auth/logout` | `POST` | Cookie | 注销退出并清除会话 |
-| `<SECURE_ENTRANCE>/api/config/data` | `GET` | Cookie | 控制台初始化全量配置数据 |
+| `<SECURE_ENTRANCE>/api/auth/methods` | `GET` | 免登录 | 查询当前启用的登录方式（`ADMIN_TOKEN` / MIAOMC Passport）及签名失败通知 |
+| `<SECURE_ENTRANCE>/api/auth/me` | `GET` | Cookie | 校验当前会话状态并返回登录方式与用户信息 |
+| `<SECURE_ENTRANCE>/api/auth/login` | `POST` | 免登录 | 管理员密钥登录并写入签名 Cookie |
+| `<SECURE_ENTRANCE>/api/auth/passport/login` | `GET` | 免登录 | 发起 MIAOMC Passport OAuth 登录跳转（含 CSRF Ticket Cookie） |
+| `<SECURE_ENTRANCE>/api/auth/passport/callback` | `GET` | 免登录 | Passport 回调兑换 Token、校验白名单并签发会话 |
+| `<SECURE_ENTRANCE>/api/auth/logout` | `POST` | 验签可选 | 校验 Cookie 签名后删除 KV 会话并清除本地 Cookie |
+| `<SECURE_ENTRANCE>/api/config/data` | `GET` | Cookie | 控制台初始化全量配置数据（含 `authInfo`） |
 | `<SECURE_ENTRANCE>/api/config/preview` | `GET` | Cookie | 实时预览指定 Profile（`?profileId=`）下发配置与被自动排除源提示 |
-| `<SECURE_ENTRANCE>/api/config/settings` | `GET/POST` | Cookie | 读取与保存系统设置（代理模板、GitHub 加速、流量巡检、日志保留天数） |
+| `<SECURE_ENTRANCE>/api/config/settings` | `GET/POST` | Cookie | 读取与保存系统设置（代理模板、GitHub 加速、流量巡检、日志保留天数、Passport 开关与动态白名单） |
 | `<SECURE_ENTRANCE>/api/config/sync-kv` | `POST` | Cookie | 手动将 D1 数据全量同步预热至 KV 缓存 |
 | `<SECURE_ENTRANCE>/api/profiles` | `GET/POST` | Cookie | 维护 Profile 订阅分组、差分代理与启用源 |
 | `<SECURE_ENTRANCE>/api/providers` | `GET/POST` | Cookie | 维护外部订阅、手动节点源与聚合合并源 |

@@ -23,6 +23,9 @@ export interface SystemSettings {
   disableOnExpired?: boolean
   // 日志自动清理保留天数 (0 表示不自动清理，默认 30)
   logRetentionDays?: number
+  // MIAOMC Passport 登录与管理员白名单
+  passportLoginEnabled?: boolean
+  passportWhitelist?: string[]
 }
 
 export interface ProfileProxySettings {
@@ -130,11 +133,21 @@ export interface TrafficCheckItemResult {
   error?: string
 }
 
+export interface AuthInfo {
+  authMethod: 'admin_token' | 'passport'
+  subjectId?: string
+  subjectType?: string
+  passportConfigured: boolean
+  passportCallbackUrl: string
+  passportEnvWhitelist: string[]
+}
+
 export interface AppData {
   globalBaseYaml: string
   providersPool: Provider[]
   profiles: Profile[]
   settings?: SystemSettings
+  authInfo?: AuthInfo
   publicOrigin: string
   prefix: string
   hasD1: boolean

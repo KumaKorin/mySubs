@@ -44,11 +44,15 @@ export async function apiRequest<T = unknown>(
     })
 
     if (res.status === 401) {
-      // 未登录拦截
-      if (!window.location.pathname.endsWith('/login')) {
+      const json = (await res.json().catch(() => ({}))) as ApiResponse<T>
+      // 未登录拦截（兼容 /login/ 尾斜杠），并保留服务端错误提示
+      if (!window.location.pathname.replace(/\/+$/, '').endsWith('/login')) {
         window.location.href = `${prefix}/login`
       }
-      return { success: false, error: 'Unauthorized' }
+      return {
+        success: false,
+        error: json.error || 'Unauthorized'
+      }
     }
 
     const json = (await res.json().catch(() => ({}))) as ApiResponse<T>

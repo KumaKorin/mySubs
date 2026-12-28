@@ -479,25 +479,13 @@ export function configToClashProxy(node: ManualNodeConfig): Record<string, unkno
   if (node.tfo) p.tfo = true
   if (node.mptcp) p.mptcp = true
 
-  // 合并自定义扩展 YAML 字段 (深度保留用户高级参数)
+  // 合并自定义扩展 YAML 字段 (递归深度保留用户高级参数与嵌套 headers)
   if (node.customFieldsYaml && node.customFieldsYaml.trim()) {
     try {
       const extraObj = yaml.load(node.customFieldsYaml)
-      if (extraObj && typeof extraObj === 'object' && !Array.isArray(extraObj)) {
-        for (const [k, v] of Object.entries(extraObj as Record<string, unknown>)) {
-          if (
-            v &&
-            typeof v === 'object' &&
-            !Array.isArray(v) &&
-            p[k] &&
-            typeof p[k] === 'object' &&
-            !Array.isArray(p[k])
-          ) {
-            p[k] = { ...(p[k] as Record<string, unknown>), ...(v as Record<string, unknown>) }
-          } else {
-            p[k] = v
-          }
-        }
+      if (isPlainObject(extraObj)) {
+        const merged = deepMergeRecords(p, extraObj)
+        Object.assign(p, merged)
       }
     } catch {
       // 忽略语法尚未写完的草稿扩展字段
@@ -505,6 +493,113 @@ export function configToClashProxy(node: ManualNodeConfig): Record<string, unkno
   }
 
   return p
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val))
+}
+
+function deepMergeRecords(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...target }
+  for (const [k, v] of Object.entries(source)) {
+    if (isPlainObject(v) && isPlainObject(result[k])) {
+      result[k] = deepMergeRecords(result[k] as Record<string, unknown>, v)
+    } else {
+      result[k] = v
+    }
+  }
+  return result
+}
+
+function parseHostPort(hostPort: string, defaultPort: number): { server: string; port: number } | null {
+  const trimmed = hostPort.trim().replace(/\/+$/, '')
+  if (!trimmed) return null
+
+  // IPv6 字面量: [2001:db8::1]:80 或 [2001:db8::1]
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']')
+    if (closeIdx === -1) return null
+    const server = trimmed.slice(1, closeIdx)
+    const rest = trimmed.slice(closeIdx + 1)
+    if (rest.startsWith(':')) {
+      const explicit = Number(rest.slice(1))
+      if (Number.isInteger(explicit) && explicit >= 1 && explicit <= 65535) {
+        return { server, port: explicit }
+      }
+      return null
+    }
+    return { server, port: defaultPort }
+  }
+
+  // IPv4 或域名: host:port 或 host
+  const lastColon = trimmed.lastIndexOf(':')
+  if (lastColon > 0) {
+    const portStr = trimmed.slice(lastColon + 1)
+    if (/^\d+$/.test(portStr)) {
+      const explicit = Number(portStr)
+      if (explicit >= 1 && explicit <= 65535) {
+        return { server: trimmed.slice(0, lastColon), port: explicit }
+      }
+      return null
+    }
+  }
+
+  return { server: trimmed, port: defaultPort }
+}
+
+/**
+ * 从原始 URI 的 authority 段精确提取显式端口，避免 new URL('http://...') 将显式 :80 归一化为空
+ */
+function extractExplicitPortFromUri(uri: string): number | null {
+  const schemeSep = uri.indexOf('://')
+  if (schemeSep === -1) return null
+  let rest = uri.slice(schemeSep + 3)
+  const endMatch = rest.search(/[/?#]/)
+  if (endMatch >= 0) rest = rest.slice(0, endMatch)
+
+  const atIdx = rest.lastIndexOf('@')
+  const hostPort = atIdx >= 0 ? rest.slice(atIdx + 1) : rest
+  if (!hostPort) return null
+
+  if (hostPort.startsWith('[')) {
+    const closeIdx = hostPort.indexOf(']')
+    if (closeIdx === -1) return null
+    const portPart = hostPort.slice(closeIdx + 1)
+    if (portPart.startsWith(':') && /^\d+$/.test(portPart.slice(1))) {
+      const n = Number(portPart.slice(1))
+      return n >= 1 && n <= 65535 ? n : null
+    }
+    return null
+  }
+
+  const colonIdx = hostPort.lastIndexOf(':')
+  if (colonIdx > 0) {
+    const portStr = hostPort.slice(colonIdx + 1)
+    if (/^\d+$/.test(portStr)) {
+      const n = Number(portStr)
+      return n >= 1 && n <= 65535 ? n : null
+    }
+  }
+  return null
+}
+
+function getUriDefaultPort(scheme: string): number {
+  switch (scheme) {
+    case 'http':
+      return 80
+    case 'https':
+      return 443
+    case 'socks5':
+    case 'socks':
+      return 1080
+    case 'ss':
+      return 8388
+    default:
+      return 443
+  }
 }
 
 /**
@@ -662,6 +757,50 @@ export function clashProxyToConfig(rawProxy: Record<string, any>, fallbackIdx = 
     if (Object.keys(extraPlugin).length > 0) pluginOptsExtra = extraPlugin
   }
 
+  const h2Opts = rawProxy['h2-opts'] && typeof rawProxy['h2-opts'] === 'object' ? rawProxy['h2-opts'] : undefined
+  if (h2Opts) {
+    const extraH2: Record<string, unknown> = {}
+    for (const [hk, hv] of Object.entries(h2Opts)) {
+      if (hk !== 'host' && hk !== 'path') extraH2[hk] = hv
+    }
+    if (Object.keys(extraH2).length > 0) remaining['h2-opts'] = extraH2
+  }
+
+  const grpcOpts =
+    rawProxy['grpc-opts'] && typeof rawProxy['grpc-opts'] === 'object' ? rawProxy['grpc-opts'] : undefined
+  if (grpcOpts) {
+    const extraGrpc: Record<string, unknown> = {}
+    for (const [gk, gv] of Object.entries(grpcOpts)) {
+      if (gk !== 'grpc-service-name') extraGrpc[gk] = gv
+    }
+    if (Object.keys(extraGrpc).length > 0) remaining['grpc-opts'] = extraGrpc
+  }
+
+  const httpOpts = rawProxy['http-opts'] && typeof rawProxy['http-opts'] === 'object' ? rawProxy['http-opts'] : undefined
+  let httpHostVal = ''
+  if (httpOpts) {
+    const extraHttp: Record<string, unknown> = {}
+    for (const [hk, hv] of Object.entries(httpOpts)) {
+      if (hk === 'path') continue
+      if (hk === 'headers' && hv && typeof hv === 'object' && !Array.isArray(hv)) {
+        const extraHttpHeaders: Record<string, unknown> = {}
+        for (const [headerKey, headerVal] of Object.entries(hv as Record<string, unknown>)) {
+          if (headerKey.toLowerCase() === 'host') {
+            httpHostVal = Array.isArray(headerVal) ? headerVal.map(String).join(',') : ensureString(headerVal)
+          } else {
+            extraHttpHeaders[headerKey] = headerVal
+          }
+        }
+        if (Object.keys(extraHttpHeaders).length > 0) {
+          extraHttp.headers = extraHttpHeaders
+        }
+      } else {
+        extraHttp[hk] = hv
+      }
+    }
+    if (Object.keys(extraHttp).length > 0) remaining['http-opts'] = extraHttp
+  }
+
   let customFieldsYaml = ''
   if (Object.keys(remaining).length > 0) {
     try {
@@ -669,7 +808,7 @@ export function clashProxyToConfig(rawProxy: Record<string, any>, fallbackIdx = 
     } catch {}
   }
 
-  const defaultNetwork: ProxyNetwork = normalizedType === 'vmess' ? 'tcp' : 'tcp'
+  const defaultNetwork: ProxyNetwork = 'tcp'
   const rawNetwork = rawProxy.network ? String(rawProxy.network).toLowerCase() : defaultNetwork
   const network: ProxyNetwork = ['tcp', 'ws', 'grpc', 'h2', 'http'].includes(rawNetwork)
     ? (rawNetwork as ProxyNetwork)
@@ -681,9 +820,6 @@ export function clashProxyToConfig(rawProxy: Record<string, any>, fallbackIdx = 
   const alpnStr = Array.isArray(rawProxy.alpn)
     ? rawProxy.alpn.map((x: unknown) => String(x)).join(',')
     : ensureString(rawProxy.alpn)
-
-  const h2Opts = rawProxy['h2-opts'] && typeof rawProxy['h2-opts'] === 'object' ? rawProxy['h2-opts'] : undefined
-  const httpOpts = rawProxy['http-opts'] && typeof rawProxy['http-opts'] === 'object' ? rawProxy['http-opts'] : undefined
 
   return {
     id: generateNodeId(),
@@ -740,9 +876,7 @@ export function clashProxyToConfig(rawProxy: Record<string, any>, fallbackIdx = 
     h2Host: Array.isArray(h2Opts?.host) ? h2Opts.host.join(',') : ensureString(h2Opts?.host),
     h2Path: ensureString(h2Opts?.path),
     httpPath: Array.isArray(httpOpts?.path) ? httpOpts.path.join(',') : ensureString(httpOpts?.path),
-    httpHost: Array.isArray(httpOpts?.headers?.Host)
-      ? httpOpts.headers.Host.join(',')
-      : ensureString(httpOpts?.headers?.Host),
+    httpHost: httpHostVal,
     dialerProxy: ensureString(rawProxy['dialer-proxy']),
     interfaceName: ensureString(rawProxy['interface-name']),
     routingMark: rawProxy['routing-mark'] ?? '',
@@ -878,9 +1012,10 @@ export function parseProxyUri(rawUri: string): ManualNodeConfig | null {
         cipher = decodedUserInfo.slice(0, colonIdx)
         password = decodedUserInfo.slice(colonIdx + 1)
 
-        const parsedHost = new URL(`http://${hostPort}`)
-        server = parsedHost.hostname.replace(/^\[|\]$/g, '')
-        port = Number(parsedHost.port) || 8388
+        const parsedHost = parseHostPort(hostPort, 8388)
+        if (!parsedHost) return null
+        server = parsedHost.server
+        port = parsedHost.port
       } else {
         // Legacy: base64(method:password@host:port)
         const decoded = decodeBase64Utf8(mainPart)
@@ -892,9 +1027,10 @@ export function parseProxyUri(rawUri: string): ManualNodeConfig | null {
         if (colonIdx === -1) return null
         cipher = userInfo.slice(0, colonIdx)
         password = userInfo.slice(colonIdx + 1)
-        const parsedHost = new URL(`http://${hostPort}`)
-        server = parsedHost.hostname.replace(/^\[|\]$/g, '')
-        port = Number(parsedHost.port) || 8388
+        const parsedHost = parseHostPort(hostPort, 8388)
+        if (!parsedHost) return null
+        server = parsedHost.server
+        port = parsedHost.port
       }
 
       const node = createDefaultNode('ss', rawName || `SS-${server}:${port}`)
@@ -931,9 +1067,10 @@ export function parseProxyUri(rawUri: string): ManualNodeConfig | null {
 
     // URL 标准格式: vless, trojan, hy2/hysteria2, tuic, socks5/socks, http/https
     const normalizedScheme = scheme === 'hy2' ? 'hysteria2' : scheme === 'socks' ? 'socks5' : scheme
+    const explicitPort = extractExplicitPortFromUri(line)
     const url = new URL(line.replace(/^[a-zA-Z0-9+.-]+:\/\//, 'http://'))
     const server = url.hostname.replace(/^\[|\]$/g, '')
-    const port = Number(url.port) || DEFAULT_PORTS[(normalizedScheme === 'https' ? 'http' : normalizedScheme) as ManualNodeProtocol] || 443
+    const port = explicitPort ?? getUriDefaultPort(scheme)
     const name = url.hash ? safeDecodeURIComponent(url.hash.slice(1)) : `${normalizedScheme.toUpperCase()}-${server}:${port}`
     const params = url.searchParams
 
@@ -967,6 +1104,9 @@ export function parseProxyUri(rawUri: string): ManualNodeConfig | null {
       } else if (node.network === 'h2') {
         node.h2Path = params.get('path') || '/'
         node.h2Host = params.get('host') || ''
+      } else if (node.network === 'http') {
+        node.httpPath = params.get('path') || '/'
+        node.httpHost = params.get('host') || ''
       }
       return node.server && node.uuid ? node : null
     }

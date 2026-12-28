@@ -214,10 +214,9 @@ export async function dbSaveProvidersPool(db: D1Database, providersList: Provide
       const encryptedUrl = await encryptAesGcm(p.url || '', appSecret)
       const providerType = normalizeProviderType(p.providerType)
       const autoDisableEnabled = providerType === 'external' && Boolean(p.autoDisableOnExhaust)
-      const effectiveAutoDisabled = autoDisableEnabled && Boolean(p.autoDisabled)
-      const effectiveReason = effectiveAutoDisabled ? p.autoDisabledReason || '' : ''
-      const effectiveDisabledAt = effectiveAutoDisabled ? p.autoDisabledAt || null : null
 
+      // 配置保存不以客户端旧草稿覆盖服务端最新自动停用状态；
+      // 仅当用户切换为非外部源或主动关闭 autoDisableOnExhaust 策略时自动清零停用状态。
       statements.push(
         db
           .prepare(`
@@ -227,7 +226,7 @@ export async function dbSaveProvidersPool(db: D1Database, providersList: Provide
             auto_disable_on_exhaust, traffic_threshold_mb, auto_disabled, auto_disabled_reason, auto_disabled_at,
             merge_source_ids, merge_config_json,
             is_deleted, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', NULL, ?, ?, 0, CURRENT_TIMESTAMP)
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             provider_type = excluded.provider_type,
@@ -242,9 +241,21 @@ export async function dbSaveProvidersPool(db: D1Database, providersList: Provide
             health_check_interval = excluded.health_check_interval,
             auto_disable_on_exhaust = excluded.auto_disable_on_exhaust,
             traffic_threshold_mb = excluded.traffic_threshold_mb,
-            auto_disabled = excluded.auto_disabled,
-            auto_disabled_reason = excluded.auto_disabled_reason,
-            auto_disabled_at = excluded.auto_disabled_at,
+            auto_disabled = CASE
+              WHEN excluded.provider_type = 'external' AND excluded.auto_disable_on_exhaust = 1
+              THEN providers.auto_disabled
+              ELSE 0
+            END,
+            auto_disabled_reason = CASE
+              WHEN excluded.provider_type = 'external' AND excluded.auto_disable_on_exhaust = 1
+              THEN providers.auto_disabled_reason
+              ELSE ''
+            END,
+            auto_disabled_at = CASE
+              WHEN excluded.provider_type = 'external' AND excluded.auto_disable_on_exhaust = 1
+              THEN providers.auto_disabled_at
+              ELSE NULL
+            END,
             merge_source_ids = excluded.merge_source_ids,
             merge_config_json = excluded.merge_config_json,
             is_deleted = 0,
@@ -265,9 +276,6 @@ export async function dbSaveProvidersPool(db: D1Database, providersList: Provide
             p.healthCheckInterval || 36000,
             autoDisableEnabled ? 1 : 0,
             Math.max(0, Number(p.trafficThresholdMb) || 0),
-            effectiveAutoDisabled ? 1 : 0,
-            effectiveReason,
-            effectiveDisabledAt,
             JSON.stringify(Array.isArray(p.mergeSourceIds) ? p.mergeSourceIds : []),
             JSON.stringify(p.mergeConfig || {})
           )

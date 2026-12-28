@@ -1,19 +1,18 @@
 /**
  * 订阅源流量巡检与自动启停引擎 (支持定时 Cron 巡检、手动一键巡检与实时代理拉取同步)
- * - 当剩余流量 <= 阈值或订阅过期时自动停用，从 /sub 与聚合源中自动排除
- * - 当巡检发现流量恢复 (重置/续费) 时，自动解除停用并恢复下发
+ * - 每个源仅原子写入自身 D1 行与独立运行态 KV Key，绝不回写整池旧配置快照
+ * - 定时日志清理与流量巡检开关完全解耦
  */
 import { evaluateTrafficStatus } from '../../shared/traffic.js'
 import { dbClearLogs, dbUpdateProviderTrafficAndStatus, logRequest } from '../db/queries.js'
 import { Env } from '../types/env.js'
 import { Provider, SystemSettings, TrafficCheckItemResult } from '../types/models.js'
-import { fetchWithTimeout } from '../utils/http.js'
+import { fetchHeadersWithTimeout } from '../utils/http.js'
 import {
   getProvidersPool,
   getSystemSettings,
   invalidateSubCache,
-  patchProviderRuntimeInCache,
-  syncProvidersPoolToKv
+  patchProviderRuntimeInCache
 } from './cache.js'
 
 /**
@@ -32,7 +31,7 @@ export function resolveTrafficPolicy(
 }
 
 /**
- * 根据已知最新流量报头同步 Provider 的自动启停状态 (实时拉取 / 定时巡检共用)
+ * 根据已知最新流量报头同步单个 Provider 的运行态与自动启停状态
  */
 export async function syncProviderTrafficAndAutoState(
   provider: Provider,
@@ -41,7 +40,7 @@ export async function syncProviderTrafficAndAutoState(
     userInfoHeader: string | null
     settings: SystemSettings
     env: Env
-    skipKvWrite?: boolean
+    skipSubInvalidation?: boolean
   }
 ): Promise<{
   autoDisabled: boolean
@@ -50,7 +49,7 @@ export async function syncProviderTrafficAndAutoState(
   changed: boolean
   action: 'disabled' | 'restored' | 'unchanged'
 }> {
-  const { statusCode, userInfoHeader, settings, env, skipKvWrite = false } = params
+  const { statusCode, userInfoHeader, settings, env, skipSubInvalidation = false } = params
   const effectiveHeader = userInfoHeader ?? provider.lastTrafficInfo ?? null
   let autoDisabled = Boolean(provider.autoDisabled)
   let autoDisabledReason: 'traffic_exhausted' | 'expired' | null = provider.autoDisabledReason || null
@@ -70,7 +69,6 @@ export async function syncProviderTrafficAndAutoState(
           autoDisabledAt = autoDisabledAt || new Date().toISOString()
         }
       } else if (autoDisabled) {
-        // 流量恢复或续费成功，自动重新启用
         autoDisabled = false
         autoDisabledReason = null
         autoDisabledAt = null
@@ -97,21 +95,19 @@ export async function syncProviderTrafficAndAutoState(
     })
   }
 
-  if (!skipKvWrite) {
-    await patchProviderRuntimeInCache(
-      provider.id,
-      {
-        lastStatus: statusCode ?? provider.lastStatus,
-        lastTrafficInfo: userInfoHeader ?? provider.lastTrafficInfo,
-        lastFetchedAt: nowIso,
-        autoDisabled,
-        autoDisabledReason,
-        autoDisabledAt
-      },
-      env,
-      { invalidateSub: changed }
-    )
-  }
+  await patchProviderRuntimeInCache(
+    provider.id,
+    {
+      lastStatus: statusCode ?? provider.lastStatus ?? null,
+      lastTrafficInfo: userInfoHeader ?? provider.lastTrafficInfo ?? null,
+      lastFetchedAt: nowIso,
+      autoDisabled,
+      autoDisabledReason,
+      autoDisabledAt
+    },
+    env,
+    { invalidateSub: changed && !skipSubInvalidation }
+  )
 
   return {
     autoDisabled,
@@ -123,13 +119,13 @@ export async function syncProviderTrafficAndAutoState(
 }
 
 /**
- * 向上游探测单个外部订阅源的流量报头 (拿到响应头后立即 cancel body，极低内存与流量消耗)
+ * 向上游探测单个外部订阅源的流量报头 (全程受超时保护，读头后立即 cancel body)
  */
 export async function probeProviderTraffic(
   provider: Provider,
   settings: SystemSettings,
   env: Env,
-  options: { skipKvWrite?: boolean } = {}
+  options: { skipSubInvalidation?: boolean } = {}
 ): Promise<TrafficCheckItemResult> {
   if (!provider.url) {
     return {
@@ -152,7 +148,7 @@ export async function probeProviderTraffic(
 
   const startTime = Date.now()
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetchHeadersWithTimeout(
       fetchUrl,
       {
         method: 'GET',
@@ -168,16 +164,12 @@ export async function probeProviderTraffic(
     const userInfoHeader = res.headers.get('subscription-userinfo') || null
     const statusCode = res.status
 
-    try {
-      await res.body?.cancel()
-    } catch {}
-
     const syncResult = await syncProviderTrafficAndAutoState(provider, {
       statusCode,
       userInfoHeader,
       settings,
       env,
-      skipKvWrite: options.skipKvWrite
+      skipSubInvalidation: options.skipSubInvalidation
     })
 
     return {
@@ -218,7 +210,8 @@ export async function probeProviderTraffic(
 
 /**
  * 批量巡检外部订阅源流量并执行自动停用 / 自动恢复
- * 用于 Cron 定时任务与后台「全量巡检流量」按钮
+ * - 关闭 autoTrafficCheckEnabled 时仅跳过流量探测，Cron 的审计日志保留清理仍独立执行
+ * - 巡检过程仅更新各源独立运行态 Key 与 D1 行，绝不回写整池旧配置快照
  */
 export async function runTrafficSweep(
   env: Env,
@@ -235,81 +228,65 @@ export async function runTrafficSweep(
   results: TrafficCheckItemResult[]
 }> {
   const { onlyAutoEnabled = false, providerIds, triggerSource = 'manual' } = options
-  const [pool, settings] = await Promise.all([getProvidersPool(env), getSystemSettings(env)])
+  const settings = await getSystemSettings(env)
 
-  if (triggerSource === 'cron' && settings.autoTrafficCheckEnabled === false) {
-    return { checkedCount: 0, disabledCount: 0, restoredCount: 0, errorCount: 0, results: [] }
-  }
-
-  // 收集被聚合源引用的子源 ID (若聚合源启用了跳过耗尽源，定时巡检也覆盖这些子源)
-  const referencedByMerged = new Set<string>()
-  for (const p of pool) {
-    if (p.providerType === 'merged' && !p.isDeleted && p.mergeConfig?.skipExhaustedSources !== false) {
-      for (const sid of p.mergeSourceIds || []) referencedByMerged.add(sid)
-    }
-  }
-
-  const targetIdSet = providerIds ? new Set(providerIds) : null
-  const targets = pool.filter(p => {
-    if (p.isDeleted || p.providerType === 'custom' || p.providerType === 'merged' || !p.url) return false
-    if (targetIdSet && !targetIdSet.has(p.id)) return false
-    if (onlyAutoEnabled) {
-      return Boolean(p.autoDisableOnExhaust) || referencedByMerged.has(p.id)
-    }
-    return true
-  })
+  const shouldProbeTraffic =
+    triggerSource !== 'cron' || settings.autoTrafficCheckEnabled !== false
 
   const results: TrafficCheckItemResult[] = []
-  const batchSize = 4
-  for (let i = 0; i < targets.length; i += batchSize) {
-    const chunk = targets.slice(i, i + batchSize)
-    const chunkResults = await Promise.all(
-      chunk.map(p => probeProviderTraffic(p, settings, env, { skipKvWrite: true }))
-    )
-    results.push(...chunkResults)
-  }
-
-  // 一次性写回聚合 KV 缓存，避免循环多次写 KV
   let anyStateChanged = false
   let disabledCount = 0
   let restoredCount = 0
   let errorCount = 0
-  const resultMap = new Map(results.map(r => [r.id, r]))
-  const nowIso = new Date().toISOString()
 
-  for (const r of results) {
-    if (r.action === 'disabled') {
-      disabledCount += 1
-      anyStateChanged = true
-    } else if (r.action === 'restored') {
-      restoredCount += 1
-      anyStateChanged = true
-    } else if (r.action === 'error') {
-      errorCount += 1
-    }
-  }
+  if (shouldProbeTraffic) {
+    const pool = await getProvidersPool(env)
 
-  if (results.length > 0) {
-    const nextPool = pool.map(p => {
-      const r = resultMap.get(p.id)
-      if (!r || r.action === 'error') return p
-      return {
-        ...p,
-        lastStatus: r.status ?? p.lastStatus,
-        lastTrafficInfo: r.lastTrafficInfo ?? p.lastTrafficInfo,
-        lastFetchedAt: nowIso,
-        autoDisabled: r.autoDisabled,
-        autoDisabledReason: r.autoDisabledReason,
-        autoDisabledAt: r.autoDisabled ? p.autoDisabledAt || nowIso : null
+    // 收集被聚合源引用的子源 ID
+    const referencedByMerged = new Set<string>()
+    for (const p of pool) {
+      if (p.providerType === 'merged' && !p.isDeleted && p.mergeConfig?.skipExhaustedSources !== false) {
+        for (const sid of p.mergeSourceIds || []) referencedByMerged.add(sid)
       }
+    }
+
+    const targetIdSet = providerIds ? new Set(providerIds) : null
+    const targets = pool.filter(p => {
+      if (p.isDeleted || p.providerType === 'custom' || p.providerType === 'merged' || !p.url) return false
+      if (targetIdSet && !targetIdSet.has(p.id)) return false
+      if (onlyAutoEnabled) {
+        return Boolean(p.autoDisableOnExhaust) || referencedByMerged.has(p.id)
+      }
+      return true
     })
-    await syncProvidersPoolToKv(nextPool, env)
+
+    const batchSize = 4
+    for (let i = 0; i < targets.length; i += batchSize) {
+      const chunk = targets.slice(i, i + batchSize)
+      const chunkResults = await Promise.all(
+        chunk.map(p => probeProviderTraffic(p, settings, env, { skipSubInvalidation: true }))
+      )
+      results.push(...chunkResults)
+    }
+
+    for (const r of results) {
+      if (r.action === 'disabled') {
+        disabledCount += 1
+        anyStateChanged = true
+      } else if (r.action === 'restored') {
+        restoredCount += 1
+        anyStateChanged = true
+      } else if (r.action === 'error') {
+        errorCount += 1
+      }
+    }
+
+    // 批量巡检结束后仅在确实发生启停状态变更时，一次性失效 /sub 缓存版本号
     if (anyStateChanged) {
       await invalidateSubCache(env)
     }
   }
 
-  // 记录状态发生切换的审计日志
   if (env.DB) {
     for (const r of results) {
       if (r.changed) {
@@ -327,7 +304,7 @@ export async function runTrafficSweep(
       }
     }
 
-    // Cron 定时任务顺带执行过期审计日志清理，防止 D1 膨胀
+    // 独立执行 Cron 审计日志保留天数清理，不受流量巡检开关影响
     if (triggerSource === 'cron') {
       const retentionDays = settings.logRetentionDays === undefined ? 30 : Number(settings.logRetentionDays)
       if (Number.isFinite(retentionDays) && retentionDays > 0) {

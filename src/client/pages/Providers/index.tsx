@@ -174,9 +174,27 @@ export const ProvidersPage: React.FC = () => {
       })
 
       if (res.success && res.data) {
-        if (Array.isArray(res.data.providers)) {
-          setProvidersPool(res.data.providers)
-        }
+        // 仅增量合并巡检返回的运行态字段，完整保留用户在本页尚未保存的配置修改与新增/删除草稿
+        const serverMap = new Map((res.data.providers || []).map(sp => [sp.id, sp]))
+        const resultMap = new Map((res.data.results || []).map(r => [r.id, r]))
+        const nowIso = new Date().toISOString()
+
+        setProvidersPool(
+          providers.map(local => {
+            const sp = serverMap.get(local.id)
+            const r = resultMap.get(local.id)
+            if (!sp && !r) return local
+            return {
+              ...local,
+              lastStatus: r?.status ?? sp?.lastStatus ?? local.lastStatus,
+              lastTrafficInfo: r?.lastTrafficInfo ?? sp?.lastTrafficInfo ?? local.lastTrafficInfo,
+              lastFetchedAt: sp?.lastFetchedAt ?? (r ? nowIso : local.lastFetchedAt),
+              autoDisabled: r ? r.autoDisabled : sp?.autoDisabled ?? local.autoDisabled,
+              autoDisabledReason: r ? r.autoDisabledReason : sp?.autoDisabledReason ?? local.autoDisabledReason,
+              autoDisabledAt: sp?.autoDisabledAt ?? local.autoDisabledAt
+            }
+          })
+        )
         const { checkedCount, disabledCount, restoredCount, errorCount } = res.data
         success(
           `巡检完成：检测 ${checkedCount} 个源，自动停用 ${disabledCount} 个，自动恢复 ${restoredCount} 个${

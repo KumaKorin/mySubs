@@ -3,7 +3,9 @@ import { Input } from '../../common/Input'
 import { Select } from '../../common/Select'
 import { Button } from '../../common/Button'
 import { Icon } from '../../common/Icon'
-import { ClashConfigObject, RuleProviderItem } from './types'
+import { useDialog } from '../../../context/DialogContext'
+import { useToast } from '../../common/Toast'
+import { ClashConfigObject, RuleProviderItem, isRuleReferencingRuleSet } from './types'
 
 interface RuleProvidersSectionProps {
   config: ClashConfigObject
@@ -11,6 +13,9 @@ interface RuleProvidersSectionProps {
 }
 
 export const RuleProvidersSection: React.FC<RuleProvidersSectionProps> = ({ config, onUpdate }) => {
+  const { confirm } = useDialog()
+  const { error, success } = useToast()
+
   const providersObj: Record<string, RuleProviderItem> =
     config['rule-providers'] && typeof config['rule-providers'] === 'object'
       ? config['rule-providers']
@@ -21,6 +26,7 @@ export const RuleProvidersSection: React.FC<RuleProvidersSectionProps> = ({ conf
   const [newBehavior, setNewBehavior] = useState('domain')
   const [newFormat, setNewFormat] = useState('mrs')
   const [newUrl, setNewUrl] = useState('')
+  const [nameError, setNameError] = useState<string | null>(null)
 
   const entries = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -46,7 +52,17 @@ export const RuleProvidersSection: React.FC<RuleProvidersSectionProps> = ({ conf
 
   const handleAdd = () => {
     const cleanName = newName.trim()
-    if (!cleanName || !newUrl.trim()) return
+    if (!cleanName || !newUrl.trim()) {
+      setNameError(!cleanName ? '请填写规则集标识名' : '请填写规则集 URL')
+      return
+    }
+    if (Object.prototype.hasOwnProperty.call(providersObj, cleanName)) {
+      const msg = `规则集「${cleanName}」已存在，请更换标识名或直接编辑下方条目`
+      setNameError(msg)
+      error(msg)
+      return
+    }
+
     onUpdate({
       'rule-providers': {
         ...providersObj,
@@ -61,12 +77,33 @@ export const RuleProvidersSection: React.FC<RuleProvidersSectionProps> = ({ conf
     })
     setNewName('')
     setNewUrl('')
+    setNameError(null)
   }
 
-  const handleDelete = (name: string) => {
-    const next = { ...providersObj }
-    delete next[name]
-    onUpdate({ 'rule-providers': next })
+  // 删除前检查分流规则中对 RULE-SET 的引用，避免生成引用缺失规则集的无效配置
+  const handleDelete = async (name: string) => {
+    const rulesList: string[] = Array.isArray(config.rules) ? config.rules.map(String) : []
+    const referencingCount = rulesList.filter(r => isRuleReferencingRuleSet(r, name)).length
+
+    if (referencingCount > 0) {
+      const ok = await confirm({
+        title: '删除被引用的规则集',
+        message: `规则集「${name}」正被 ${referencingCount} 条分流规则引用。确认删除后，将同步移除关联规则并删除该规则集定义。`,
+        variant: 'danger',
+        confirmText: '确认删除并移除关联规则'
+      })
+      if (!ok) return
+    }
+
+    const nextProviders = { ...providersObj }
+    delete nextProviders[name]
+
+    const patch: ClashConfigObject = { 'rule-providers': nextProviders }
+    if (referencingCount > 0) {
+      patch.rules = rulesList.filter(r => !isRuleReferencingRuleSet(r, name))
+      success(`已删除规则集「${name}」并同步移除 ${referencingCount} 条关联规则`)
+    }
+    onUpdate(patch)
   }
 
   return (
@@ -83,7 +120,10 @@ export const RuleProvidersSection: React.FC<RuleProvidersSectionProps> = ({ conf
               autoCapitalize="none"
               spellCheck={false}
               value={newName}
-              onChange={e => setNewName(e.target.value)}
+              onChange={e => {
+                setNewName(e.target.value)
+                if (nameError) setNameError(null)
+              }}
             />
           </div>
           <div className="sm:col-span-2 flex flex-col gap-1.5">
@@ -120,7 +160,10 @@ export const RuleProvidersSection: React.FC<RuleProvidersSectionProps> = ({ conf
               autoCapitalize="none"
               spellCheck={false}
               value={newUrl}
-              onChange={e => setNewUrl(e.target.value)}
+              onChange={e => {
+                setNewUrl(e.target.value)
+                if (nameError) setNameError(null)
+              }}
             />
           </div>
           <div className="sm:col-span-2">
@@ -136,6 +179,12 @@ export const RuleProvidersSection: React.FC<RuleProvidersSectionProps> = ({ conf
             </Button>
           </div>
         </div>
+        {nameError && (
+          <div role="alert" className="text-xs text-danger flex items-center gap-1.5">
+            <Icon name="ri-error-warning-line" />
+            <span>{nameError}</span>
+          </div>
+        )}
       </div>
 
       {/* 搜索 */}

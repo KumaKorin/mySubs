@@ -1,8 +1,10 @@
 /**
- * KV 边缘极速缓存与 D1 同步服务 (v2.1 聚合缓存优化版)
- * - 将 Provider 池与 Profile 列表聚合为单 Key 缓存，消除 N+1 次 KV 读写放大
- * - /sub 边缘缓存保存完整元信息，命中缓存不丢失文件名与审计 profile 信息
- * - 流量状态更新增量写回聚合缓存，仅在启停状态变化时失效 /sub 缓存
+ * KV 边缘极速缓存与 D1 同步服务 (v2.1 配置与运行态分离版)
+ * - 配置层与运行态层彻底分离：
+ *   - 配置层使用单 Key 加密存储 (KEY_PROVIDERS_POOL_V2)，仅在管理员保存配置时写入
+ *   - 运行态层按 providerId 独立单 Key 存储 (PREFIX_PROVIDER_RUNTIME + id，24h TTL)，
+ *     彻底根除并发更新相互覆盖以及耗时巡检用旧快照覆盖新配置或复活已删除源的问题
+ * - 配置保存时保留服务端最新运行态，不让浏览器旧表单覆写 Cron 触发的自动停用/恢复状态
  */
 import { encryptAesGcm, decryptAesGcm, generateRandomHexToken } from './crypto.js'
 import { DEFAULT_TEMPLATE } from '../constants/default-template.js'
@@ -24,14 +26,27 @@ import { Profile, Provider, SystemSettings } from '../types/models.js'
 export const KEY_GLOBAL_BASE_YAML = 'data:yaml:global_base'
 export const KEY_SYSTEM_SETTINGS = 'data:settings:system'
 export const KEY_PROVIDERS_POOL_V2 = 'data:encrypted:providers_pool_v2'
+export const PREFIX_PROVIDER_RUNTIME = 'data:runtime:provider:'
 export const KEY_PROFILES_LIST_V2 = 'data:profiles:list_v2'
 export const KEY_SUB_CACHE_VERSION = 'data:sub:cache_version'
 export const PREFIX_SUB_YAML = 'data:cache:sub:'
 export const PREFIX_MERGED_CACHE = 'data:cache:merged:'
 
+const PROVIDER_RUNTIME_TTL_SECONDS = 86400 // 运行态缓存 24 小时 TTL，过期后自动回源 D1 自愈
+
 // 兼容旧版 KV Key (只读回退用)
 const LEGACY_KEY_PROVIDER_MAP = 'data:meta:provider:map'
 const LEGACY_PREFIX_PROVIDER_ENCRYPTED = 'data:encrypted:provider:'
+
+export interface ProviderRuntimeState {
+  lastStatus?: number | null
+  lastTrafficInfo?: string | null
+  lastFetchedAt?: string | number | null
+  autoDisabled?: boolean
+  autoDisabledReason?: 'traffic_exhausted' | 'expired' | null
+  autoDisabledAt?: string | null
+  updatedAtMs?: number
+}
 
 export interface SubCacheEntry {
   yaml: string
@@ -133,29 +148,149 @@ export async function saveGlobalBaseYaml(yamlString: string, env: Env): Promise<
 }
 
 // ==========================================
-// 3. Provider 资源池聚合缓存 (单 Key 读写，彻底消除 N+1)
+// 3. Provider 配置层 + 独立单源运行态层
 // ==========================================
 
+function extractRuntimeState(p: Provider): ProviderRuntimeState {
+  return {
+    lastStatus: p.lastStatus ?? null,
+    lastTrafficInfo: p.lastTrafficInfo ?? null,
+    lastFetchedAt: p.lastFetchedAt ?? null,
+    autoDisabled: Boolean(p.autoDisabled),
+    autoDisabledReason: p.autoDisabledReason ?? null,
+    autoDisabledAt: p.autoDisabledAt ?? null,
+    updatedAtMs: Date.now()
+  }
+}
+
+function stripRuntimeFromConfig(p: Provider): Provider {
+  const {
+    lastStatus: _ls,
+    lastTrafficInfo: _lt,
+    lastFetchedAt: _lf,
+    autoDisabled: _ad,
+    autoDisabledReason: _adr,
+    autoDisabledAt: _ada,
+    ...configOnly
+  } = p
+  return configOnly as Provider
+}
+
+function mergeConfigAndRuntime(config: Provider, runtime: ProviderRuntimeState | null): Provider {
+  const autoDisableAllowed = config.providerType === 'external' && Boolean(config.autoDisableOnExhaust)
+  const rawAutoDisabled = runtime ? Boolean(runtime.autoDisabled) : Boolean(config.autoDisabled)
+  const effectiveAutoDisabled = autoDisableAllowed && rawAutoDisabled
+
+  return {
+    ...config,
+    lastStatus: runtime ? runtime.lastStatus ?? null : config.lastStatus ?? null,
+    lastTrafficInfo: runtime ? runtime.lastTrafficInfo ?? null : config.lastTrafficInfo ?? null,
+    lastFetchedAt: runtime ? runtime.lastFetchedAt ?? null : config.lastFetchedAt ?? null,
+    autoDisabled: effectiveAutoDisabled,
+    autoDisabledReason: effectiveAutoDisabled
+      ? (runtime ? runtime.autoDisabledReason : config.autoDisabledReason) || null
+      : null,
+    autoDisabledAt: effectiveAutoDisabled
+      ? (runtime ? runtime.autoDisabledAt : config.autoDisabledAt) || null
+      : null
+  }
+}
+
+async function readProviderRuntimeFromKv(
+  kv: KVNamespace,
+  providerId: string
+): Promise<ProviderRuntimeState | null> {
+  const raw = await kv.get(`${PREFIX_PROVIDER_RUNTIME}${providerId}`)
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as ProviderRuntimeState
+  } catch {
+    return null
+  }
+}
+
+async function writeProviderRuntimeToKv(
+  kv: KVNamespace,
+  providerId: string,
+  runtime: ProviderRuntimeState
+): Promise<void> {
+  await kv.put(
+    `${PREFIX_PROVIDER_RUNTIME}${providerId}`,
+    JSON.stringify({ ...runtime, updatedAtMs: Date.now() }),
+    { expirationTtl: PROVIDER_RUNTIME_TTL_SECONDS }
+  )
+}
+
+/**
+ * 将 Provider 配置层写入聚合单 Key (不包含易变运行态，防止与并发巡检/拉取冲突)
+ */
+export async function syncProvidersConfigToKv(providersArray: Provider[], env: Env): Promise<void> {
+  const kv = getKv(env)
+  if (!kv || !Array.isArray(providersArray)) return
+
+  const configOnlyList = providersArray.map(stripRuntimeFromConfig)
+  const encrypted = await encryptAesGcm(JSON.stringify(configOnlyList), env.APP_SECRET || '')
+  await kv.put(KEY_PROVIDERS_POOL_V2, encrypted)
+}
+
+/**
+ * 全量同步配置层 + 各单源运行态 Key 至 KV (仅供全量预热/冷启动回填使用)
+ */
 export async function syncProvidersPoolToKv(providersArray: Provider[], env: Env): Promise<void> {
   const kv = getKv(env)
   if (!kv || !Array.isArray(providersArray)) return
 
-  const encrypted = await encryptAesGcm(JSON.stringify(providersArray), env.APP_SECRET || '')
-  await kv.put(KEY_PROVIDERS_POOL_V2, encrypted)
+  await Promise.all([
+    syncProvidersConfigToKv(providersArray, env),
+    ...providersArray.map(p => writeProviderRuntimeToKv(kv, p.id, extractRuntimeState(p)))
+  ])
 }
 
+/**
+ * 读取全部 Provider (配置单 Key + 各单源运行态独立 Key 合并，未命中时回源 D1)
+ */
 export async function getProvidersPool(env: Env): Promise<Provider[]> {
   const kv = getKv(env)
 
-  // 1. 优先从聚合单 Key 读取 (1 次 KV 读 + 1 次解密)
   if (kv) {
     const encryptedPool = await kv.get(KEY_PROVIDERS_POOL_V2)
     if (encryptedPool) {
       try {
         const decrypted = await decryptAesGcm(encryptedPool, env.APP_SECRET || '')
-        const list = JSON.parse(decrypted)
-        if (Array.isArray(list)) {
-          return list as Provider[]
+        const configList = JSON.parse(decrypted)
+        if (Array.isArray(configList)) {
+          const runtimes = await Promise.all(
+            configList.map((p: Provider) => readProviderRuntimeFromKv(kv, p.id))
+          )
+
+          // 若存在运行态 TTL 过期未命中且绑定了 D1，从 D1 补齐缺失运行态并回填
+          const hasMissingRuntime = runtimes.some(r => r === null)
+          if (hasMissingRuntime && env.DB && configList.length > 0) {
+            const dbList = await dbGetProvidersPool(env.DB, env.APP_SECRET || '')
+            const dbMap = new Map(dbList.map(p => [p.id, p]))
+            const backfillTasks: Promise<void>[] = []
+
+            const merged = configList.map((cfg: Provider, idx: number) => {
+              let rt = runtimes[idx]
+              if (!rt) {
+                const dbRow = dbMap.get(cfg.id)
+                if (dbRow) {
+                  rt = extractRuntimeState(dbRow)
+                  backfillTasks.push(writeProviderRuntimeToKv(kv, cfg.id, rt))
+                }
+              }
+              return mergeConfigAndRuntime(cfg, rt)
+            })
+
+            if (backfillTasks.length > 0) {
+              await Promise.all(backfillTasks)
+            }
+            return merged
+          }
+
+          return configList.map((cfg: Provider, idx: number) =>
+            mergeConfigAndRuntime(cfg, runtimes[idx])
+          )
         }
       } catch (err) {
         console.error('Failed to decrypt aggregated providers pool:', err)
@@ -163,7 +298,7 @@ export async function getProvidersPool(env: Env): Promise<Provider[]> {
     }
   }
 
-  // 2. D1 回源并写入聚合单 Key
+  // D1 回源并分别回填配置层与各独立运行态 Key
   if (env.DB) {
     const list = await dbGetProvidersPool(env.DB, env.APP_SECRET || '')
     if (kv) {
@@ -172,7 +307,7 @@ export async function getProvidersPool(env: Env): Promise<Provider[]> {
     return list
   }
 
-  // 3. 纯 KV 模式向后兼容旧版分散 Key
+  // 纯 KV 模式向后兼容旧版分散 Key
   if (kv) {
     const legacyMapRaw = await kv.get(LEGACY_KEY_PROVIDER_MAP)
     if (legacyMapRaw) {
@@ -222,35 +357,29 @@ export async function getProvidersByIds(ids: string[], env: Env): Promise<Provid
 }
 
 /**
- * 增量更新单个 Provider 在 KV 中的运行态字段 (流量 / 状态 / 自动停用标记)
- * 避免删除整池缓存引发 D1 穿透，且仅在启停状态变化时才使 /sub 缓存失效
+ * 原子更新单个 Provider 的独立运行态 Key (零整池读改写，并发更新其他源互不干扰，不触碰配置快照)
  */
 export async function patchProviderRuntimeInCache(
   providerId: string,
-  patch: Partial<
-    Pick<
-      Provider,
-      'lastStatus' | 'lastTrafficInfo' | 'lastFetchedAt' | 'autoDisabled' | 'autoDisabledReason' | 'autoDisabledAt'
-    >
-  >,
+  patch: Partial<ProviderRuntimeState>,
   env: Env,
   options: { invalidateSub?: boolean } = {}
-): Promise<Provider | null> {
-  const pool = await getProvidersPool(env)
-  let updatedItem: Provider | null = null
-  const nextPool = pool.map(p => {
-    if (p.id !== providerId) return p
-    updatedItem = { ...p, ...patch }
-    return updatedItem
-  })
+): Promise<ProviderRuntimeState | null> {
+  const kv = getKv(env)
+  if (!kv || !providerId) return null
 
-  if (updatedItem) {
-    await syncProvidersPoolToKv(nextPool, env)
-    if (options.invalidateSub) {
-      await invalidateSubCache(env)
-    }
+  const existing = (await readProviderRuntimeFromKv(kv, providerId)) || {}
+  const nextState: ProviderRuntimeState = {
+    ...existing,
+    ...patch,
+    updatedAtMs: Date.now()
   }
-  return updatedItem
+
+  await writeProviderRuntimeToKv(kv, providerId, nextState)
+  if (options.invalidateSub) {
+    await invalidateSubCache(env)
+  }
+  return nextState
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -258,7 +387,6 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-
 export async function saveProvidersPool(providersArray: Provider[], env: Env): Promise<void> {
   if (!Array.isArray(providersArray)) return
 
-  // 1. 统一确保所有 provider id 为标准 UUID，并保留既有运行态流量字段避免覆盖清空
   const existingPool = await getProvidersPool(env).catch(() => [] as Provider[])
   const existingMap = new Map(existingPool.map(p => [p.id, p]))
 
@@ -270,21 +398,34 @@ export async function saveProvidersPool(providersArray: Provider[], env: Env): P
       p.id = crypto.randomUUID()
       if (oldId) idMigrationMap.set(oldId, p.id)
     }
+
+    // 保留服务端最新运行态，禁止浏览器旧草稿覆盖 Cron 刚更新的流量或自动停用状态
     const prev = existingMap.get(p.id)
+    const allowAutoDisable = p.providerType === 'external' && Boolean(p.autoDisableOnExhaust)
+
     if (prev) {
-      if (p.lastStatus === undefined) p.lastStatus = prev.lastStatus
-      if (p.lastTrafficInfo === undefined) p.lastTrafficInfo = prev.lastTrafficInfo
-      if (p.lastFetchedAt === undefined) p.lastFetchedAt = prev.lastFetchedAt
-    }
-    if (p.providerType !== 'external' || !p.autoDisableOnExhaust) {
+      p.lastStatus = prev.lastStatus ?? null
+      p.lastTrafficInfo = prev.lastTrafficInfo ?? null
+      p.lastFetchedAt = prev.lastFetchedAt ?? null
+      if (allowAutoDisable) {
+        p.autoDisabled = Boolean(prev.autoDisabled)
+        p.autoDisabledReason = prev.autoDisabled ? prev.autoDisabledReason || null : null
+        p.autoDisabledAt = prev.autoDisabled ? prev.autoDisabledAt || null : null
+      } else {
+        p.autoDisabled = false
+        p.autoDisabledReason = null
+        p.autoDisabledAt = null
+      }
+    } else {
       p.autoDisabled = false
       p.autoDisabledReason = null
       p.autoDisabledAt = null
     }
+
     return p
   })
 
-  // 同步修正 merged 源中的引用 ID
+  // 同步修正 merged 源中的引用 ID 并级联同步 Profile
   if (idMigrationMap.size > 0) {
     for (const p of normalizedList) {
       if (Array.isArray(p.mergeSourceIds)) {
@@ -292,7 +433,6 @@ export async function saveProvidersPool(providersArray: Provider[], env: Env): P
       }
     }
 
-    // 级联同步 Profile 中的引用 ID
     try {
       const profiles = await getProfiles(env)
       let profileUpdated = false
@@ -329,13 +469,41 @@ export async function saveProvidersPool(providersArray: Provider[], env: Env): P
     }
   }
 
-  // 2. 写入 D1 主库
+  // 1. 写入 D1 主库 (SQL 层面亦保护服务端已有 auto_disabled 状态)
   if (env.DB) {
     await dbSaveProvidersPool(env.DB, normalizedList, env.APP_SECRET || '')
   }
 
-  // 3. 写入单 Key KV 聚合缓存并刷新版本号
-  await syncProvidersPoolToKv(normalizedList, env)
+  // 2. 写入配置层单 Key；仅对被删除源清理运行态 Key，对主动关闭自动停用的源清零停用标志
+  const kv = getKv(env)
+  if (kv) {
+    const newIdSet = new Set(normalizedList.map(p => p.id))
+    const runtimeTasks: Promise<void>[] = [syncProvidersConfigToKv(normalizedList, env)]
+
+    for (const oldP of existingPool) {
+      if (!newIdSet.has(oldP.id)) {
+        runtimeTasks.push(kv.delete(`${PREFIX_PROVIDER_RUNTIME}${oldP.id}`))
+      }
+    }
+
+    for (const p of normalizedList) {
+      const prev = existingMap.get(p.id)
+      const turnedOffAutoDisable =
+        prev && prev.autoDisabled && (p.providerType !== 'external' || !p.autoDisableOnExhaust)
+      if (turnedOffAutoDisable) {
+        runtimeTasks.push(
+          patchProviderRuntimeInCache(
+            p.id,
+            { autoDisabled: false, autoDisabledReason: null, autoDisabledAt: null },
+            env
+          ).then(() => undefined)
+        )
+      }
+    }
+
+    await Promise.all(runtimeTasks)
+  }
+
   await invalidateSubCache(env)
 }
 

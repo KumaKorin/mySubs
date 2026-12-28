@@ -1,12 +1,15 @@
 /**
- * 多订阅源聚合合并引擎 (支持合并相同/相似订阅、节点去重、重名防冲突、跳过耗尽源、总流量汇总)
+ * 多订阅源聚合合并引擎
+ * - 支持合并相同/相似订阅、节点去重、重名防冲突、跳过耗尽源、总流量汇总
+ * - 全程带响应体读取超时保护 (fetchTextWithTimeout)
+ * - 重命名或去重后自动同步修正同源节点的 dialer-proxy 链式代理引用
  */
 import yaml from 'js-yaml'
 import { extractClashProxiesFromPayload } from '../../shared/manual-nodes.js'
 import { aggregateTrafficHeaders, evaluateTrafficStatus } from '../../shared/traffic.js'
 import { Env } from '../types/env.js'
 import { MergeProviderConfig, Profile, Provider, SystemSettings } from '../types/models.js'
-import { fetchWithTimeout } from '../utils/http.js'
+import { fetchTextWithTimeout } from '../utils/http.js'
 import {
   getMergedCachedEntry,
   MergedCacheEntry,
@@ -52,18 +55,22 @@ function getEffectiveMergeConfig(provider: Provider): MergeProviderConfig {
 /**
  * 为节点生成去重指纹
  */
-function getProxyDedupeKey(proxy: Record<string, any>, strategy: MergeProviderConfig['dedupeStrategy']): string | null {
+function getProxyDedupeKey(
+  proxy: Record<string, any>,
+  strategy: MergeProviderConfig['dedupeStrategy']
+): string | null {
   if (strategy === 'none') return null
   if (strategy === 'name') {
     return String(proxy.name || '').trim().toLowerCase()
   }
-  // server_port_type: 同协议 + 同服务器 + 同端口 + 关键传输参数视为同一节点
   const type = String(proxy.type || '').toLowerCase()
   const server = String(proxy.server || '').trim().toLowerCase()
   const port = String(proxy.port || '')
   const net = String(proxy.network || 'tcp').toLowerCase()
   const wsPath = proxy['ws-opts']?.path ? String(proxy['ws-opts'].path) : ''
-  const grpcSvc = proxy['grpc-opts']?.['grpc-service-name'] ? String(proxy['grpc-opts']['grpc-service-name']) : ''
+  const grpcSvc = proxy['grpc-opts']?.['grpc-service-name']
+    ? String(proxy['grpc-opts']['grpc-service-name'])
+    : ''
   return `${type}|${server}|${port}|${net}|${wsPath}|${grpcSvc}`
 }
 
@@ -104,7 +111,6 @@ export async function buildMergedProviderPayload(
   const providerMap = new Map(allProviders.map(p => [p.id, p]))
   const effectiveProfileProxy = resolveEffectiveProfileProxy(profile, settings)
 
-  // 按配置顺序获取合法子源 (禁止递归引用 merged 源)
   const sourceProviders: Provider[] = []
   const seenSourceIds = new Set<string>()
   for (const sid of mergedProvider.mergeSourceIds || []) {
@@ -128,7 +134,7 @@ export async function buildMergedProviderPayload(
     }
   }
 
-  // 并发拉取所有子源
+  // 并发拉取所有子源 (使用 fetchTextWithTimeout 确保响应体读取全程受超时约束)
   const fetchResults = await Promise.all(
     sourceProviders.map(async (sub): Promise<{
       source: Provider
@@ -137,7 +143,6 @@ export async function buildMergedProviderPayload(
       status: 'ok' | 'skipped_exhausted' | 'error'
       message?: string
     }> => {
-      // 手动节点源直接本地解析
       if (sub.providerType === 'custom') {
         const proxies = extractClashProxiesFromPayload(sub.customNodesYaml || '')
         return {
@@ -158,7 +163,6 @@ export async function buildMergedProviderPayload(
         }
       }
 
-      // 若开启跳过耗尽源且已处于自动停用状态 (且非强制刷新)
       if (config.skipExhaustedSources !== false && sub.autoDisabled && !forceRefresh) {
         return {
           source: sub,
@@ -180,7 +184,7 @@ export async function buildMergedProviderPayload(
       }
 
       try {
-        const res = await fetchWithTimeout(
+        const res = await fetchTextWithTimeout(
           fetchUrl,
           {
             method: 'GET',
@@ -194,9 +198,8 @@ export async function buildMergedProviderPayload(
         )
 
         const userInfoHeader = res.headers.get('subscription-userinfo') || null
-        const bodyText = await res.text()
 
-        // 异步回写子源最新流量与自动启停状态
+        // 异步同步该子源的独立运行态 Key 与 D1 行 (互不干扰其他子源)
         const syncTask = syncProviderTrafficAndAutoState(sub, {
           statusCode: res.status,
           userInfoHeader,
@@ -219,7 +222,6 @@ export async function buildMergedProviderPayload(
           }
         }
 
-        // 实时检查最新流量报头是否用尽或过期
         if (config.skipExhaustedSources !== false && userInfoHeader) {
           const policy = resolveTrafficPolicy(sub, settings)
           const evalRes = evaluateTrafficStatus(userInfoHeader, policy)
@@ -234,7 +236,7 @@ export async function buildMergedProviderPayload(
           }
         }
 
-        const proxies = extractClashProxiesFromPayload(bodyText)
+        const proxies = extractClashProxiesFromPayload(res.text)
         return {
           source: sub,
           proxies,
@@ -253,9 +255,9 @@ export async function buildMergedProviderPayload(
     })
   )
 
-  // 汇总节点：执行去重 + 重名冲突消解 (确保输出绝无重复节点名)
+  // 汇总节点：执行去重 + 重名冲突消解 + 同步修正同源节点间 dialer-proxy 引用
   const mergedProxies: Record<string, any>[] = []
-  const seenDedupeKeys = new Set<string>()
+  const dedupeKeyToFinalName = new Map<string, string>()
   const usedNames = new Set<string>()
   const trafficHeaders: Array<string | null> = []
   const sourceDetails: MergedSourceDetail[] = []
@@ -295,19 +297,22 @@ export async function buildMergedProviderPayload(
     }
 
     activeSourceCount += 1
-    let keptFromThisSource = 0
+    const sourceProxies: Record<string, any>[] = []
+    const sourceRenameMap = new Map<string, string>()
 
     for (const rawProxy of item.proxies) {
+      const originalName = String(rawProxy.name || '未命名节点').trim() || '未命名节点'
       const dedupeKey = getProxyDedupeKey(rawProxy, config.dedupeStrategy)
-      if (dedupeKey && seenDedupeKeys.has(dedupeKey)) {
+
+      if (dedupeKey && dedupeKeyToFinalName.has(dedupeKey)) {
+        // 若被去重掉的节点在同源中曾作为前置代理，将其映射到最终保留节点名
+        if (!sourceRenameMap.has(originalName)) {
+          sourceRenameMap.set(originalName, dedupeKeyToFinalName.get(dedupeKey)!)
+        }
         continue
-      }
-      if (dedupeKey) {
-        seenDedupeKeys.add(dedupeKey)
       }
 
       const proxyCopy = { ...rawProxy }
-      const originalName = String(proxyCopy.name || '未命名节点').trim() || '未命名节点'
       let finalName = originalName
 
       if (config.renameStrategy === 'always_prefix') {
@@ -320,7 +325,6 @@ export async function buildMergedProviderPayload(
         }
       }
 
-      // 兜底确保名称绝对唯一 (防同一源内部本身就有重复名或加前缀后依然撞名)
       if (usedNames.has(finalName)) {
         let seq = 2
         while (usedNames.has(`${finalName} (${seq})`)) {
@@ -330,17 +334,36 @@ export async function buildMergedProviderPayload(
       }
 
       usedNames.add(finalName)
+      if (dedupeKey) {
+        dedupeKeyToFinalName.set(dedupeKey, finalName)
+      }
+      if (!sourceRenameMap.has(originalName)) {
+        sourceRenameMap.set(originalName, finalName)
+      }
+
       proxyCopy.name = finalName
-      mergedProxies.push(proxyCopy)
-      keptFromThisSource += 1
+      sourceProxies.push(proxyCopy)
     }
+
+    // 同步修正本源内所有链式代理 dialer-proxy 对重命名/去重节点的引用
+    for (const proxy of sourceProxies) {
+      const dialer = proxy['dialer-proxy']
+      if (typeof dialer === 'string' && dialer.trim()) {
+        const mapped = sourceRenameMap.get(dialer.trim())
+        if (mapped && mapped !== dialer.trim()) {
+          proxy['dialer-proxy'] = mapped
+        }
+      }
+    }
+
+    mergedProxies.push(...sourceProxies)
 
     sourceDetails.push({
       id: item.source.id,
       name: item.source.name,
       providerType: item.source.providerType || 'external',
       status: 'ok',
-      nodeCount: keptFromThisSource,
+      nodeCount: sourceProxies.length,
       trafficInfo: item.trafficInfo
     })
   }
@@ -353,7 +376,6 @@ export async function buildMergedProviderPayload(
   const aggregatedTraffic =
     config.aggregateTraffic !== false ? aggregateTrafficHeaders(trafficHeaders) : null
 
-  // 仅当有成功拉取到有效节点时写入短时缓存 (5 分钟)，避免把临时上游故障缓存起来
   if (activeSourceCount > 0 && mergedProxies.length > 0) {
     const cacheEntry: MergedCacheEntry = {
       yaml: finalYaml,

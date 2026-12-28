@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useState, useEffect } from 'react'
 import { Input } from '../../common/Input'
 import { Switch } from '../../common/Switch'
 import { Select } from '../../common/Select'
@@ -10,10 +10,34 @@ interface TunSnifferSectionProps {
   onUpdate: (patch: ClashConfigObject) => void
 }
 
+function formatPortsList(ports: unknown): string {
+  if (!Array.isArray(ports)) return ''
+  return ports.map(String).join(', ')
+}
+
 export const TunSnifferSection: React.FC<TunSnifferSectionProps> = ({ config, onUpdate }) => {
   const tun = config.tun && typeof config.tun === 'object' ? config.tun : {}
   const sniffer = config.sniffer && typeof config.sniffer === 'object' ? config.sniffer : {}
   const sniffProtocols = sniffer.sniff && typeof sniffer.sniff === 'object' ? sniffer.sniff : {}
+
+  const httpPortsStr = formatPortsList(sniffProtocols.HTTP?.ports)
+  const tlsPortsStr = formatPortsList(sniffProtocols.TLS?.ports)
+  const quicPortsStr = formatPortsList(sniffProtocols.QUIC?.ports)
+
+  // 独立维护端口原始输入草稿，支持自由输入 "443, 8443" 而在失焦或回车时解析回配置数组
+  const [portDrafts, setPortDrafts] = useState({
+    HTTP: httpPortsStr,
+    TLS: tlsPortsStr,
+    QUIC: quicPortsStr
+  })
+
+  useEffect(() => {
+    setPortDrafts({
+      HTTP: httpPortsStr,
+      TLS: tlsPortsStr,
+      QUIC: quicPortsStr
+    })
+  }, [httpPortsStr, tlsPortsStr, quicPortsStr])
 
   const updateTun = (partial: Record<string, any>) => {
     onUpdate({ tun: { ...tun, ...partial } })
@@ -23,12 +47,7 @@ export const TunSnifferSection: React.FC<TunSnifferSectionProps> = ({ config, on
     onUpdate({ sniffer: { ...sniffer, ...partial } })
   }
 
-  const formatPorts = (ports: any): string => {
-    if (!Array.isArray(ports)) return ''
-    return ports.map(String).join(', ')
-  }
-
-  const updateSniffPorts = (proto: 'HTTP' | 'TLS' | 'QUIC', raw: string) => {
+  const commitSniffPorts = (proto: 'HTTP' | 'TLS' | 'QUIC', raw: string) => {
     const list = raw
       .split(',')
       .map(s => s.trim())
@@ -146,24 +165,22 @@ export const TunSnifferSection: React.FC<TunSnifferSectionProps> = ({ config, on
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <Input
-            label="HTTP 嗅探端口 (逗号分隔)"
-            placeholder="80, 8080-8880"
-            value={formatPorts(sniffProtocols.HTTP?.ports)}
-            onChange={e => updateSniffPorts('HTTP', e.target.value)}
-          />
-          <Input
-            label="TLS 嗅探端口 (逗号分隔)"
-            placeholder="443, 8443"
-            value={formatPorts(sniffProtocols.TLS?.ports)}
-            onChange={e => updateSniffPorts('TLS', e.target.value)}
-          />
-          <Input
-            label="QUIC 嗅探端口 (逗号分隔)"
-            placeholder="443, 8443"
-            value={formatPorts(sniffProtocols.QUIC?.ports)}
-            onChange={e => updateSniffPorts('QUIC', e.target.value)}
-          />
+          {(['HTTP', 'TLS', 'QUIC'] as const).map(proto => (
+            <Input
+              key={proto}
+              label={`${proto} 嗅探端口 (逗号分隔，失焦生效)`}
+              placeholder={proto === 'HTTP' ? '80, 8080-8880' : '443, 8443'}
+              value={portDrafts[proto]}
+              onChange={e => setPortDrafts(prev => ({ ...prev, [proto]: e.target.value }))}
+              onBlur={e => commitSniffPorts(proto, e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  commitSniffPorts(proto, portDrafts[proto])
+                }
+              }}
+            />
+          ))}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

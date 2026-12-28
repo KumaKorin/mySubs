@@ -1,10 +1,17 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { Input } from '../../common/Input'
 import { Switch } from '../../common/Switch'
 import { Select } from '../../common/Select'
 import { Button } from '../../common/Button'
 import { Icon } from '../../common/Icon'
-import { ClashConfigObject, ProxyGroupItem } from './types'
+import { useDialog } from '../../../context/DialogContext'
+import { useToast } from '../../common/Toast'
+import {
+  ClashConfigObject,
+  ProxyGroupItem,
+  isRuleReferencingTarget,
+  replaceClashRuleTarget
+} from './types'
 
 interface ProxyGroupsSectionProps {
   config: ClashConfigObject
@@ -19,11 +26,33 @@ const GROUP_TYPES = [
   { value: 'load-balance', label: 'load-balance (负载均衡)' }
 ]
 
+function generateUniqueGroupName(base: string, existingGroups: ProxyGroupItem[]): string {
+  const existingSet = new Set(existingGroups.map(g => String(g.name || '').trim()))
+  if (!existingSet.has(base)) return base
+  let seq = 2
+  while (existingSet.has(`${base}${seq}`)) {
+    seq += 1
+  }
+  return `${base}${seq}`
+}
+
+function generateNewGroupName(existingGroups: ProxyGroupItem[]): string {
+  const existingSet = new Set(existingGroups.map(g => String(g.name || '').trim()))
+  let seq = existingGroups.length + 1
+  while (existingSet.has(`策略组_${seq}`)) {
+    seq += 1
+  }
+  return `策略组_${seq}`
+}
+
 export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
   config,
   providerNames,
   onUpdate
 }) => {
+  const { confirm } = useDialog()
+  const { error, success } = useToast()
+
   const groups: ProxyGroupItem[] = Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : []
   const staticProxyNames: string[] = Array.isArray(config.proxies)
     ? config.proxies.map((p: any) => p?.name).filter(Boolean)
@@ -32,9 +61,17 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
   const [selectedIdx, setSelectedIdx] = useState<number>(0)
   const [search, setSearch] = useState('')
   const [customProxyDraft, setCustomProxyDraft] = useState('')
+  const [nameDraft, setNameDraft] = useState('')
+  const [nameError, setNameError] = useState<string | null>(null)
 
   const safeIdx = groups.length > 0 ? Math.min(selectedIdx, groups.length - 1) : -1
   const currentGroup = safeIdx >= 0 ? groups[safeIdx] : null
+
+  // 切换选中策略组或外部配置变化时同步名称草稿
+  useEffect(() => {
+    setNameDraft(currentGroup?.name || '')
+    setNameError(null)
+  }, [safeIdx, currentGroup?.name])
 
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -43,7 +80,6 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
       .filter(({ group }) => !q || String(group.name || '').toLowerCase().includes(q))
   }, [groups, search])
 
-  // 所有可供当前策略组引用的候选节点/策略组名
   const candidateTargets = useMemo(() => {
     const set = new Set<string>(['DIRECT', 'REJECT', ...staticProxyNames])
     for (const g of groups) {
@@ -65,7 +101,6 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
     if (safeIdx < 0 || !currentGroup) return
     const next = [...groups]
     const updated = { ...currentGroup, ...partial }
-    // 清理未启用或空数组字段，保持 YAML 整洁
     if (Array.isArray(updated.proxies) && updated.proxies.length === 0) delete updated.proxies
     if (Array.isArray(updated.use) && updated.use.length === 0) delete updated.use
     if (!updated.filter) delete updated.filter
@@ -74,10 +109,30 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
     commitGroups(next)
   }
 
-  // 修改策略组名称并级联同步 rules 与其他策略组对该策略组名的引用
-  const handleRenameGroup = (newName: string) => {
+  // 在失焦/确认时一次性原子提交重命名，校验非空且唯一，并按顶层逗号同步更新全部规则与策略组引用
+  const handleCommitRename = () => {
     if (safeIdx < 0 || !currentGroup) return
-    const oldName = currentGroup.name
+    const oldName = String(currentGroup.name || '').trim()
+    const newName = nameDraft.trim()
+
+    if (!newName) {
+      setNameError('策略组名称不能为空')
+      setNameDraft(oldName)
+      return
+    }
+
+    if (newName === oldName) {
+      setNameError(null)
+      return
+    }
+
+    const isDuplicate = groups.some((g, i) => i !== safeIdx && String(g.name || '').trim() === newName)
+    if (isDuplicate) {
+      setNameError(`已存在同名策略组「${newName}」`)
+      error(`已存在同名策略组「${newName}」`)
+      return
+    }
+
     const nextGroups = groups.map((g, i) => {
       if (i === safeIdx) return { ...g, name: newName }
       if (oldName && Array.isArray(g.proxies) && g.proxies.includes(oldName)) {
@@ -90,27 +145,20 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
     })
 
     const extraPatch: ClashConfigObject = {}
-    if (oldName && newName && oldName !== newName && Array.isArray(config.rules)) {
-      extraPatch.rules = config.rules.map((rule: unknown) => {
-        if (typeof rule !== 'string') return rule
-        const parts = rule.split(',')
-        if (parts.length >= 2) {
-          // MATCH,目标 或 TYPE,VALUE,目标(,no-resolve)
-          const targetPos = parts[0].trim().toUpperCase() === 'MATCH' ? 1 : 2
-          if (parts[targetPos] && parts[targetPos].trim() === oldName) {
-            parts[targetPos] = newName
-            return parts.join(',')
-          }
-        }
-        return rule
-      })
+    if (oldName && Array.isArray(config.rules)) {
+      extraPatch.rules = config.rules.map((rule: unknown) =>
+        typeof rule === 'string' ? replaceClashRuleTarget(rule, oldName, newName) : rule
+      )
     }
+
+    setNameError(null)
     commitGroups(nextGroups, extraPatch)
   }
 
   const handleAddGroup = () => {
+    const uniqueName = generateNewGroupName(groups)
     const newGroup: ProxyGroupItem = {
-      name: `策略组_${groups.length + 1}`,
+      name: uniqueName,
       type: 'select',
       'include-all': true
     }
@@ -122,9 +170,10 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
   const handleDuplicateGroup = (idx: number) => {
     const src = groups[idx]
     if (!src) return
+    const copyName = generateUniqueGroupName(`${src.name}_副本`, groups)
     const copy: ProxyGroupItem = {
       ...src,
-      name: `${src.name}_副本`,
+      name: copyName,
       proxies: src.proxies ? [...src.proxies] : undefined,
       use: src.use ? [...src.use] : undefined
     }
@@ -134,11 +183,66 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
     setSelectedIdx(idx + 1)
   }
 
-  const handleDeleteGroup = (idx: number) => {
-    const next = groups.filter((_, i) => i !== idx)
-    commitGroups(next)
-    if (selectedIdx >= next.length) {
-      setSelectedIdx(Math.max(0, next.length - 1))
+  // 删除策略组前检查规则与其他策略组引用，避免残留失效引用导致 Clash/Mihomo 无法加载
+  const handleDeleteGroup = async (idx: number) => {
+    const target = groups[idx]
+    if (!target) return
+    const targetName = String(target.name || '').trim()
+
+    const rulesList: string[] = Array.isArray(config.rules) ? config.rules.map(String) : []
+    const affectedRulesCount = targetName
+      ? rulesList.filter(r => isRuleReferencingTarget(r, targetName)).length
+      : 0
+    const affectedGroupsCount = targetName
+      ? groups.filter((g, i) => i !== idx && Array.isArray(g.proxies) && g.proxies.includes(targetName)).length
+      : 0
+
+    if (affectedRulesCount > 0 || affectedGroupsCount > 0) {
+      const ok = await confirm({
+        title: '删除被引用的策略组',
+        message: `策略组「${targetName}」正被 ${affectedRulesCount} 条分流规则和 ${affectedGroupsCount} 个其他策略组引用。确认删除后，关联规则目标将自动替换为 DIRECT，关联策略组成员将自动清理。`,
+        variant: 'danger',
+        confirmText: '确认删除并同步清理'
+      })
+      if (!ok) return
+    }
+
+    const nextGroups = groups
+      .filter((_, i) => i !== idx)
+      .map(g => {
+        if (!targetName || !Array.isArray(g.proxies) || !g.proxies.includes(targetName)) {
+          return g
+        }
+        const filteredProxies = g.proxies.filter(p => p !== targetName)
+        const nextG = { ...g }
+        if (filteredProxies.length > 0) {
+          nextG.proxies = filteredProxies
+        } else {
+          delete nextG.proxies
+          const hasOtherSources = Boolean(
+            nextG['include-all'] ||
+              nextG['include-all-proxies'] ||
+              nextG['include-all-providers'] ||
+              (Array.isArray(nextG.use) && nextG.use.length > 0)
+          )
+          if (!hasOtherSources) {
+            nextG.proxies = ['DIRECT']
+          }
+        }
+        return nextG
+      })
+
+    const extraPatch: ClashConfigObject = {}
+    if (targetName && affectedRulesCount > 0) {
+      extraPatch.rules = rulesList.map(r => replaceClashRuleTarget(r, targetName, 'DIRECT'))
+    }
+
+    commitGroups(nextGroups, extraPatch)
+    if (selectedIdx >= nextGroups.length) {
+      setSelectedIdx(Math.max(0, nextGroups.length - 1))
+    }
+    if (affectedRulesCount > 0 || affectedGroupsCount > 0) {
+      success(`已删除「${targetName}」并同步清理相关引用`)
     }
   }
 
@@ -207,7 +311,7 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
           ) : (
             filteredEntries.map(({ group, idx }) => (
               <div
-                key={`${group.name}-${idx}`}
+                key={`group-${idx}`}
                 onClick={() => setSelectedIdx(idx)}
                 className={`group p-2.5 rounded-lg border cursor-pointer transition-colors flex items-center justify-between gap-2 ${
                   safeIdx === idx
@@ -288,11 +392,22 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
               <Input
-                label="策略组名称 (修改将自动同步规则引用)"
-                value={currentGroup.name || ''}
-                onChange={e => handleRenameGroup(e.target.value)}
+                label="策略组名称 (失焦或回车同步引用)"
+                value={nameDraft}
+                error={nameError || undefined}
+                onChange={e => {
+                  setNameDraft(e.target.value)
+                  if (nameError) setNameError(null)
+                }}
+                onBlur={handleCommitRename}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    handleCommitRename()
+                  }
+                }}
               />
               <div className="flex flex-col gap-1.5">
                 <label className="text-xs font-semibold text-muted-foreground">策略组类型</label>
@@ -397,7 +512,9 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
             {/* 引用 Provider (use) */}
             {providerNames.length > 0 && (
               <div className="flex flex-col gap-2 p-3.5 rounded-xl bg-muted/20 border border-border">
-                <span className="text-xs font-semibold text-muted-foreground">指定订阅源 (use，开启 include-all 时可留空)</span>
+                <span className="text-xs font-semibold text-muted-foreground">
+                  指定订阅源 (use，开启 include-all 时可留空)
+                </span>
                 <div className="flex flex-wrap gap-1.5">
                   {providerNames.map(pName => {
                     const active = Array.isArray(currentGroup.use) && currentGroup.use.includes(pName)
@@ -429,7 +546,6 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
                 </span>
               </div>
 
-              {/* 已选成员排序列表 */}
               {Array.isArray(currentGroup.proxies) && currentGroup.proxies.length > 0 && (
                 <div className="flex flex-col gap-1">
                   {currentGroup.proxies.map((member, mIdx) => (
@@ -468,7 +584,6 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
                 </div>
               )}
 
-              {/* 手动输入自定义节点名 */}
               <div className="flex items-center gap-2">
                 <input
                   type="text"
@@ -498,7 +613,6 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
                 </Button>
               </div>
 
-              {/* 点选快捷追加已有策略组 */}
               <div className="flex flex-wrap gap-1.5">
                 {candidateTargets
                   .filter(name => !(currentGroup.proxies || []).includes(name))

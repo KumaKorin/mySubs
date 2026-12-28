@@ -9,8 +9,8 @@ interface DataContextType {
   activeProfileId: string
   setActiveProfileId: (id: string) => void
   refreshData: () => Promise<void>
-  setProfiles: (profiles: Profile[]) => void
-  setProvidersPool: (providers: Provider[]) => void
+  setProfiles: React.Dispatch<React.SetStateAction<Profile[]>>
+  setProvidersPool: React.Dispatch<React.SetStateAction<Provider[]>>
   setGlobalBaseYaml: (yaml: string) => void
   setSettings: (settings: SystemSettings) => void
 }
@@ -45,12 +45,20 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     refreshData()
   }, [refreshData])
 
-  const setProfiles = useCallback((profiles: Profile[]) => {
-    setData(prev => (prev ? { ...prev, profiles } : null))
+  const setProfiles = useCallback<React.Dispatch<React.SetStateAction<Profile[]>>>(action => {
+    setData(prev => {
+      if (!prev) return null
+      const next = typeof action === 'function' ? action(prev.profiles) : action
+      return { ...prev, profiles: next }
+    })
   }, [])
 
-  const setProvidersPool = useCallback((providersPool: Provider[]) => {
-    setData(prev => (prev ? { ...prev, providersPool } : null))
+  const setProvidersPool = useCallback<React.Dispatch<React.SetStateAction<Provider[]>>>(action => {
+    setData(prev => {
+      if (!prev) return null
+      const next = typeof action === 'function' ? action(prev.providersPool) : action
+      return { ...prev, providersPool: next }
+    })
   }, [])
 
   const setGlobalBaseYaml = useCallback((globalBaseYaml: string) => {

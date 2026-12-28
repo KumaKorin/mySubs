@@ -17,7 +17,7 @@ import {
 import { buildMergedProviderPayload } from '../services/merger.js'
 import { syncProviderTrafficAndAutoState } from '../services/traffic-monitor.js'
 import { resolveEffectiveProfileProxy, resolveEffectiveProviderSettings } from '../services/yaml.js'
-import { logRequest } from '../db/queries.js'
+import { dbUpdateProviderTrafficAndStatus, logRequest } from '../db/queries.js'
 import { extractClientInfo, fetchWithTimeout, filterProxyResponseHeaders } from '../utils/http.js'
 
 export const customProviderRoute = new Hono<AppContext>()
@@ -234,20 +234,31 @@ customProviderRoute.get('/proxy/:id', async (c) => {
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : 'Failed to fetch upstream provider'
     const durationMs = Date.now() - reqStartTime
+    const nowIso = new Date().toISOString()
     c.executionCtx?.waitUntil(
-      logRequest(c.env.DB, {
-        request_type: isViaCustomProxy ? 'provider-proxy' : 'provider',
-        profile_id: targetProfile.id,
-        profile_name: targetProfile.name,
-        target_id: targetProvider.id,
-        target_name: targetProvider.name,
-        client_ip: clientIp,
-        client_country: clientCountry,
-        user_agent: userAgent,
-        status_code: 502,
-        duration_ms: durationMs,
-        error_message: errMsg
-      })
+      Promise.all([
+        logRequest(c.env.DB, {
+          request_type: isViaCustomProxy ? 'provider-proxy' : 'provider',
+          profile_id: targetProfile.id,
+          profile_name: targetProfile.name,
+          target_id: targetProvider.id,
+          target_name: targetProvider.name,
+          client_ip: clientIp,
+          client_country: clientCountry,
+          user_agent: userAgent,
+          status_code: 502,
+          duration_ms: durationMs,
+          error_message: errMsg
+        }),
+        c.env.DB
+          ? dbUpdateProviderTrafficAndStatus(c.env.DB, targetProvider.id, { statusCode: 502 })
+          : Promise.resolve(),
+        patchProviderRuntimeInCache(
+          targetProvider.id,
+          { lastStatus: 502, lastFetchedAt: nowIso },
+          c.env
+        )
+      ])
     )
     return c.text(`Failed to proxy provider: ${errMsg}`, 502)
   }
@@ -313,6 +324,12 @@ customProviderRoute.get('/merged/:id', async (c) => {
           duration_ms: durationMs,
           user_info: mergedResult.userInfo || `nodes=${mergedResult.nodeCount}; sources=${mergedResult.activeSourceCount}`
         }),
+        c.env.DB
+          ? dbUpdateProviderTrafficAndStatus(c.env.DB, mergedProvider.id, {
+              statusCode: 200,
+              trafficInfo: mergedResult.userInfo
+            })
+          : Promise.resolve(),
         patchProviderRuntimeInCache(
           mergedProvider.id,
           {
@@ -346,20 +363,31 @@ customProviderRoute.get('/merged/:id', async (c) => {
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : 'Failed to build merged provider'
     const durationMs = Date.now() - reqStartTime
+    const nowIso = new Date().toISOString()
     c.executionCtx?.waitUntil(
-      logRequest(c.env.DB, {
-        request_type: 'provider-merged',
-        profile_id: targetProfile.id,
-        profile_name: targetProfile.name,
-        target_id: mergedProvider.id,
-        target_name: mergedProvider.name,
-        client_ip: clientIp,
-        client_country: clientCountry,
-        user_agent: userAgent,
-        status_code: 502,
-        duration_ms: durationMs,
-        error_message: errMsg
-      })
+      Promise.all([
+        logRequest(c.env.DB, {
+          request_type: 'provider-merged',
+          profile_id: targetProfile.id,
+          profile_name: targetProfile.name,
+          target_id: mergedProvider.id,
+          target_name: mergedProvider.name,
+          client_ip: clientIp,
+          client_country: clientCountry,
+          user_agent: userAgent,
+          status_code: 502,
+          duration_ms: durationMs,
+          error_message: errMsg
+        }),
+        c.env.DB
+          ? dbUpdateProviderTrafficAndStatus(c.env.DB, mergedProvider.id, { statusCode: 502 })
+          : Promise.resolve(),
+        patchProviderRuntimeInCache(
+          mergedProvider.id,
+          { lastStatus: 502, lastFetchedAt: nowIso },
+          c.env
+        )
+      ])
     )
     return c.text(`Failed to build merged provider: ${errMsg}`, 502)
   }

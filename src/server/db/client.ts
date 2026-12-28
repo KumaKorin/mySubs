@@ -110,7 +110,12 @@ export async function ensureD1Tables(db: D1Database): Promise<void> {
           if (colName && existingCols.has(colName)) continue
           try {
             await db.prepare(sql).run()
-          } catch {}
+          } catch (alterErr) {
+            const msg = alterErr instanceof Error ? alterErr.message : String(alterErr)
+            if (!/duplicate column name/i.test(msg)) {
+              throw alterErr
+            }
+          }
         }
       } catch (err) {
         console.error('Failed to init D1 tables:', err)

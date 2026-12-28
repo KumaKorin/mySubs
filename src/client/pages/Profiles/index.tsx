@@ -470,6 +470,7 @@ export const ProfilesPage: React.FC = () => {
             </div>
           ) : (
             <ConfigVisualEditor
+              key={currentProfile.id}
               value={currentProfile.customBaseYaml || data?.globalBaseYaml || ''}
               onChange={val => updateCurrentProfile({ customBaseYaml: val })}
               providerNames={providerNames}

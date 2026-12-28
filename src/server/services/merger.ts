@@ -52,8 +52,26 @@ function getEffectiveMergeConfig(provider: Provider): MergeProviderConfig {
   }
 }
 
+function readCaseInsensitiveHeader(headers: unknown, targetKey: string): string {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return ''
+  const lower = targetKey.toLowerCase()
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === lower) {
+      return Array.isArray(v) ? v.map(String).join(',').trim().toLowerCase() : String(v ?? '').trim().toLowerCase()
+    }
+  }
+  return ''
+}
+
+function normalizeListKey(val: unknown): string {
+  if (Array.isArray(val)) {
+    return val.map(v => String(v ?? '').trim().toLowerCase()).filter(Boolean).join(',')
+  }
+  return val !== undefined && val !== null ? String(val).trim().toLowerCase() : ''
+}
+
 /**
- * 为节点生成去重指纹
+ * 为节点生成去重指纹 (包含传输层 Host/Path/ServiceName 与 SNI/Reality 公钥，避免误合并同入口 CDN/中转节点)
  */
 function getProxyDedupeKey(
   proxy: Record<string, any>,
@@ -67,11 +85,20 @@ function getProxyDedupeKey(
   const server = String(proxy.server || '').trim().toLowerCase()
   const port = String(proxy.port || '')
   const net = String(proxy.network || 'tcp').toLowerCase()
+  const sni = String(proxy.servername || proxy.sni || '').trim().toLowerCase()
   const wsPath = proxy['ws-opts']?.path ? String(proxy['ws-opts'].path) : ''
+  const wsHost = readCaseInsensitiveHeader(proxy['ws-opts']?.headers, 'host')
   const grpcSvc = proxy['grpc-opts']?.['grpc-service-name']
     ? String(proxy['grpc-opts']['grpc-service-name'])
     : ''
-  return `${type}|${server}|${port}|${net}|${wsPath}|${grpcSvc}`
+  const h2Host = normalizeListKey(proxy['h2-opts']?.host)
+  const h2Path = proxy['h2-opts']?.path ? String(proxy['h2-opts'].path) : ''
+  const httpHost = readCaseInsensitiveHeader(proxy['http-opts']?.headers, 'host')
+  const httpPath = normalizeListKey(proxy['http-opts']?.path)
+  const realityPbk = proxy['reality-opts']?.['public-key']
+    ? String(proxy['reality-opts']['public-key']).trim()
+    : ''
+  return `${type}|${server}|${port}|${net}|${sni}|${wsPath}|${wsHost}|${grpcSvc}|${h2Host}|${h2Path}|${httpHost}|${httpPath}|${realityPbk}`
 }
 
 /**
@@ -265,10 +292,6 @@ export async function buildMergedProviderPayload(
   let skippedSourceCount = 0
 
   for (const item of fetchResults) {
-    if (item.trafficInfo && config.aggregateTraffic !== false) {
-      trafficHeaders.push(item.trafficInfo)
-    }
-
     if (item.status === 'skipped_exhausted') {
       skippedSourceCount += 1
       sourceDetails.push({
@@ -296,13 +319,26 @@ export async function buildMergedProviderPayload(
       continue
     }
 
+    // 仅汇总当前实际生效子源的流量，避免已过期或拉取失败的旧缓存流量污染剩余额度
+    if (item.trafficInfo && config.aggregateTraffic !== false) {
+      trafficHeaders.push(item.trafficInfo)
+    }
+
     activeSourceCount += 1
     const sourceProxies: Record<string, any>[] = []
     const sourceRenameMap = new Map<string, string>()
+    // 针对 server_port_type 按单源内序号区分共用中转入口的不同节点，避免误删同源节点
+    const sourceKeyCounts = new Map<string, number>()
 
     for (const rawProxy of item.proxies) {
       const originalName = String(rawProxy.name || '未命名节点').trim() || '未命名节点'
-      const dedupeKey = getProxyDedupeKey(rawProxy, config.dedupeStrategy)
+      const baseDedupeKey = getProxyDedupeKey(rawProxy, config.dedupeStrategy)
+      let dedupeKey = baseDedupeKey
+      if (baseDedupeKey && config.dedupeStrategy === 'server_port_type') {
+        const occ = sourceKeyCounts.get(baseDedupeKey) || 0
+        sourceKeyCounts.set(baseDedupeKey, occ + 1)
+        dedupeKey = `${baseDedupeKey}#${occ}`
+      }
 
       if (dedupeKey && dedupeKeyToFinalName.has(dedupeKey)) {
         // 若被去重掉的节点在同源中曾作为前置代理，将其映射到最终保留节点名
@@ -321,7 +357,11 @@ export async function buildMergedProviderPayload(
         if (config.renameStrategy === 'prefix_on_conflict') {
           finalName = `[${item.source.name}] ${originalName}`
         } else {
-          finalName = `${originalName} #2`
+          let seq = 2
+          while (usedNames.has(`${originalName} #${seq}`)) {
+            seq += 1
+          }
+          finalName = `${originalName} #${seq}`
         }
       }
 

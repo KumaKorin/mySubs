@@ -162,12 +162,20 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
     return updated
   }
 
+  const shouldBlockDirtySwitch =
+    isDirtyNode && (selectedIndex >= 0 || Boolean(editingNode.server.trim()) || Boolean(editingNode.rawProtocol))
+
   const handleTabChange = (tab: 'visual' | 'import' | 'yaml') => {
     if (tab === activeTab) return
 
     if (activeTab === 'visual') {
-      const latest = commitCurrentEditingIfNeeded(false) || nodes
-      setYamlText(nodesListToYaml(latest))
+      if (shouldBlockDirtySwitch) {
+        const committed = commitCurrentEditingIfNeeded(true)
+        if (!committed) return
+        setYamlText(nodesListToYaml(committed))
+      } else {
+        setYamlText(nodesListToYaml(nodes))
+      }
     } else if (activeTab === 'yaml') {
       const parsed = yamlToNodesList(yamlText)
       setNodes(parsed)
@@ -192,10 +200,13 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
   }
 
   const handleSelectNode = (idx: number) => {
-    if (isDirtyNode) {
-      commitCurrentEditingIfNeeded(false)
+    let sourceList = nodes
+    if (shouldBlockDirtySwitch) {
+      const committed = commitCurrentEditingIfNeeded(true)
+      if (!committed) return
+      sourceList = committed
     }
-    const target = nodes[idx]
+    const target = sourceList[idx]
     if (!target) return
     setSelectedIndex(idx)
     setEditingNode({ ...target })
@@ -204,10 +215,13 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
   }
 
   const handleAddNewNode = () => {
-    if (isDirtyNode) {
-      commitCurrentEditingIfNeeded(false)
+    let baseLen = nodes.length
+    if (shouldBlockDirtySwitch) {
+      const committed = commitCurrentEditingIfNeeded(true)
+      if (!committed) return
+      baseLen = committed.length
     }
-    const fresh = createDefaultNode('vless', `节点-${nodes.length + 1}`)
+    const fresh = createDefaultNode('vless', `节点-${baseLen + 1}`)
     setEditingNode(fresh)
     setSelectedIndex(-1)
     setIsDirtyNode(true)
@@ -251,7 +265,7 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
   }
 
   const handleProtocolChange = (nextType: ManualNodeProtocol) => {
-    if (nextType === editingNode.type) return
+    if (!editingNode.rawProtocol && nextType === editingNode.type) return
     const defaults = createDefaultNode(nextType, editingNode.name)
     setEditingNode(prev => ({
       ...defaults,
@@ -264,7 +278,9 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
       routingMark: prev.routingMark,
       tfo: prev.tfo,
       mptcp: prev.mptcp,
-      customFieldsYaml: prev.customFieldsYaml
+      customFieldsYaml: prev.customFieldsYaml,
+      rawProtocol: undefined,
+      rawProxy: undefined
     }))
     setIsDirtyNode(true)
     setFormError(null)
@@ -301,7 +317,7 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
     let finalYaml = yamlText
     if (activeTab === 'visual') {
       // 若当前有正在编辑且已填写地址的节点，直接保存前自动校验并合并，避免改动丢失
-      if (isDirtyNode && (selectedIndex >= 0 || editingNode.server.trim())) {
+      if (shouldBlockDirtySwitch) {
         const committed = commitCurrentEditingIfNeeded(true)
         if (!committed) return
         finalYaml = nodesListToYaml(committed)
@@ -317,7 +333,8 @@ export const ManualNodeModal: React.FC<ManualNodeModalProps> = ({
   }
 
   const showTransportFields =
-    editingNode.type === 'vmess' || editingNode.type === 'vless' || editingNode.type === 'trojan'
+    !editingNode.rawProtocol &&
+    (editingNode.type === 'vmess' || editingNode.type === 'vless' || editingNode.type === 'trojan')
 
   return (
     <Modal
@@ -438,7 +455,9 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                     <div className="flex flex-col min-w-0 pr-2">
                       <span className="text-xs font-semibold truncate text-foreground">{n.name}</span>
                       <span className="text-xs font-mono text-muted-foreground truncate">
-                        <span className="uppercase text-primary font-semibold mr-1.5">{n.type}</span>
+                        <span className="uppercase text-primary font-semibold mr-1.5">
+                          {n.rawProtocol || n.type}
+                        </span>
                         {n.server}:{n.port}
                       </span>
                     </div>
@@ -507,7 +526,7 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                     type="button"
                     onClick={() => handleProtocolChange(opt.value)}
                     className={`px-2.5 py-2 rounded-lg border text-left text-xs font-medium transition-colors flex items-center gap-2 ${
-                      editingNode.type === opt.value
+                      !editingNode.rawProtocol && editingNode.type === opt.value
                         ? 'border-primary bg-primary/10 text-primary font-semibold'
                         : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground'
                     }`}
@@ -546,8 +565,12 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                   type="number"
                   min={1}
                   max={65535}
-                  value={editingNode.port}
-                  onChange={e => patchEditing({ port: Number(e.target.value) || 0 })}
+                  value={editingNode.port > 0 ? editingNode.port : ''}
+                  onChange={e =>
+                    patchEditing({
+                      port: e.target.value === '' ? 0 : parseInt(e.target.value, 10) || 0
+                    })
+                  }
                   required
                 />
               </div>
@@ -557,11 +580,20 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
             <div className="p-4 rounded-xl bg-muted/20 border border-border flex flex-col gap-3">
               <span className="text-xs font-semibold text-foreground uppercase tracking-wide flex items-center gap-1.5">
                 <Icon name="ri-settings-4-line text-primary" />
-                {editingNode.type} 参数
+                {editingNode.rawProtocol || editingNode.type} 参数
               </span>
 
+              {editingNode.rawProtocol && (
+                <div className="px-3 py-2.5 rounded-lg bg-primary/5 border border-primary/20 text-xs text-muted-foreground flex items-start gap-2">
+                  <Icon name="ri-information-line text-primary text-sm shrink-0 mt-0.5" />
+                  <span>
+                    当前节点使用扩展协议 <b className="font-mono text-foreground">{editingNode.rawProtocol}</b>，保存时会完整保留原始字段；如需修改协议专属参数，请在下方「附加扩展 YAML 字段」或切换到「YAML 源码」标签页编辑。点击上方内置协议按钮可转换为对应协议。
+                  </span>
+                </div>
+              )}
+
               {/* SOCKS5 / HTTP */}
-              {(editingNode.type === 'socks5' || editingNode.type === 'http') && (
+              {!editingNode.rawProtocol && (editingNode.type === 'socks5' || editingNode.type === 'http') && (
                 <div className="flex flex-col gap-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <Input
@@ -719,7 +751,8 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                       <Input
                         label="协议版本"
                         type="number"
-                        value={editingNode.pluginVersion || '3'}
+                        placeholder="3"
+                        value={editingNode.pluginVersion ?? ''}
                         onChange={e => patchEditing({ pluginVersion: e.target.value })}
                       />
                     </div>
@@ -1165,7 +1198,7 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                     <Input
                       label="ALPN (默认 h3)"
                       placeholder="h3"
-                      value={editingNode.alpn || 'h3'}
+                      value={editingNode.alpn ?? ''}
                       onChange={e => patchEditing({ alpn: e.target.value })}
                     />
                     <Input
@@ -1204,7 +1237,7 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
-                    value={editingNode.wsPath || '/'}
+                    value={editingNode.wsPath ?? ''}
                     onChange={e => patchEditing({ wsPath: e.target.value })}
                   />
                   <Input
@@ -1238,7 +1271,7 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                   <Input
                     label="HTTP/2 Path"
                     placeholder="/"
-                    value={editingNode.h2Path || '/'}
+                    value={editingNode.h2Path ?? ''}
                     onChange={e => patchEditing({ h2Path: e.target.value })}
                   />
                   <Input
@@ -1255,7 +1288,7 @@ tuic://uuid:password@example.com:443?congestion_control=bbr&alpn=h3#TUIC节点`}
                   <Input
                     label="HTTP Path (逗号分隔)"
                     placeholder="/"
-                    value={editingNode.httpPath || '/'}
+                    value={editingNode.httpPath ?? ''}
                     onChange={e => patchEditing({ httpPath: e.target.value })}
                   />
                   <Input

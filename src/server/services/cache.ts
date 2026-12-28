@@ -12,6 +12,8 @@ import {
   dbGetGlobalBaseYaml,
   dbSaveGlobalBaseYaml,
   dbGetProvidersPool,
+  dbGetProviderById,
+  dbGetProvidersByIds,
   dbSaveProvidersPool,
   dbGetProfiles,
   dbGetProfileByToken,
@@ -212,13 +214,36 @@ async function readProviderRuntimeFromKv(
 async function writeProviderRuntimeToKv(
   kv: KVNamespace,
   providerId: string,
-  runtime: ProviderRuntimeState
+  runtime: ProviderRuntimeState,
+  env?: Env
 ): Promise<void> {
-  await kv.put(
-    `${PREFIX_PROVIDER_RUNTIME}${providerId}`,
-    JSON.stringify({ ...runtime, updatedAtMs: Date.now() }),
-    { expirationTtl: PROVIDER_RUNTIME_TTL_SECONDS }
-  )
+  const payload = JSON.stringify({ ...runtime, updatedAtMs: Date.now() })
+  if (env && !env.DB) {
+    // 纯 KV 模式（无 D1 主库）下不设置 TTL，避免停用状态与流量数据 24 小时后过期丢失
+    await kv.put(`${PREFIX_PROVIDER_RUNTIME}${providerId}`, payload)
+  } else {
+    await kv.put(`${PREFIX_PROVIDER_RUNTIME}${providerId}`, payload, {
+      expirationTtl: PROVIDER_RUNTIME_TTL_SECONDS
+    })
+  }
+}
+
+async function readProvidersConfigFromKv(
+  kv: KVNamespace,
+  appSecret: string
+): Promise<Provider[] | null> {
+  const encryptedPool = await kv.get(KEY_PROVIDERS_POOL_V2)
+  if (!encryptedPool) return null
+  try {
+    const decrypted = await decryptAesGcm(encryptedPool, appSecret)
+    const configList = JSON.parse(decrypted)
+    if (Array.isArray(configList)) {
+      return configList as Provider[]
+    }
+  } catch (err) {
+    console.error('Failed to decrypt aggregated providers pool:', err)
+  }
+  return null
 }
 
 /**
@@ -242,7 +267,7 @@ export async function syncProvidersPoolToKv(providersArray: Provider[], env: Env
 
   await Promise.all([
     syncProvidersConfigToKv(providersArray, env),
-    ...providersArray.map(p => writeProviderRuntimeToKv(kv, p.id, extractRuntimeState(p)))
+    ...providersArray.map(p => writeProviderRuntimeToKv(kv, p.id, extractRuntimeState(p), env))
   ])
 }
 
@@ -253,48 +278,40 @@ export async function getProvidersPool(env: Env): Promise<Provider[]> {
   const kv = getKv(env)
 
   if (kv) {
-    const encryptedPool = await kv.get(KEY_PROVIDERS_POOL_V2)
-    if (encryptedPool) {
-      try {
-        const decrypted = await decryptAesGcm(encryptedPool, env.APP_SECRET || '')
-        const configList = JSON.parse(decrypted)
-        if (Array.isArray(configList)) {
-          const runtimes = await Promise.all(
-            configList.map((p: Provider) => readProviderRuntimeFromKv(kv, p.id))
-          )
+    const configList = await readProvidersConfigFromKv(kv, env.APP_SECRET || '')
+    if (configList) {
+      const runtimes = await Promise.all(
+        configList.map((p: Provider) => readProviderRuntimeFromKv(kv, p.id))
+      )
 
-          // 若存在运行态 TTL 过期未命中且绑定了 D1，从 D1 补齐缺失运行态并回填
-          const hasMissingRuntime = runtimes.some(r => r === null)
-          if (hasMissingRuntime && env.DB && configList.length > 0) {
-            const dbList = await dbGetProvidersPool(env.DB, env.APP_SECRET || '')
-            const dbMap = new Map(dbList.map(p => [p.id, p]))
-            const backfillTasks: Promise<void>[] = []
+      // 若存在运行态 TTL 过期未命中且绑定了 D1，从 D1 补齐缺失运行态并回填
+      const hasMissingRuntime = runtimes.some(r => r === null)
+      if (hasMissingRuntime && env.DB && configList.length > 0) {
+        const dbList = await dbGetProvidersPool(env.DB, env.APP_SECRET || '')
+        const dbMap = new Map(dbList.map(p => [p.id, p]))
+        const backfillTasks: Promise<void>[] = []
 
-            const merged = configList.map((cfg: Provider, idx: number) => {
-              let rt = runtimes[idx]
-              if (!rt) {
-                const dbRow = dbMap.get(cfg.id)
-                if (dbRow) {
-                  rt = extractRuntimeState(dbRow)
-                  backfillTasks.push(writeProviderRuntimeToKv(kv, cfg.id, rt))
-                }
-              }
-              return mergeConfigAndRuntime(cfg, rt)
-            })
-
-            if (backfillTasks.length > 0) {
-              await Promise.all(backfillTasks)
+        const merged = configList.map((cfg: Provider, idx: number) => {
+          let rt = runtimes[idx]
+          if (!rt) {
+            const dbRow = dbMap.get(cfg.id)
+            if (dbRow) {
+              rt = extractRuntimeState(dbRow)
+              backfillTasks.push(writeProviderRuntimeToKv(kv, cfg.id, rt, env))
             }
-            return merged
           }
+          return mergeConfigAndRuntime(cfg, rt)
+        })
 
-          return configList.map((cfg: Provider, idx: number) =>
-            mergeConfigAndRuntime(cfg, runtimes[idx])
-          )
+        if (backfillTasks.length > 0) {
+          await Promise.all(backfillTasks)
         }
-      } catch (err) {
-        console.error('Failed to decrypt aggregated providers pool:', err)
+        return merged
       }
+
+      return configList.map((cfg: Provider, idx: number) =>
+        mergeConfigAndRuntime(cfg, runtimes[idx])
+      )
     }
   }
 
@@ -338,12 +355,74 @@ export async function getProvidersPool(env: Env): Promise<Provider[]> {
 
 export async function getProviderById(id: string, env: Env): Promise<Provider | null> {
   if (!id) return null
+  const kv = getKv(env)
+
+  if (kv) {
+    const configList = await readProvidersConfigFromKv(kv, env.APP_SECRET || '')
+    if (configList) {
+      const cfg = configList.find(p => p.id === id)
+      if (!cfg) return null
+      let rt = await readProviderRuntimeFromKv(kv, id)
+      if (!rt && env.DB) {
+        const dbRow = await dbGetProviderById(env.DB, id, env.APP_SECRET || '')
+        if (dbRow) {
+          rt = extractRuntimeState(dbRow)
+          await writeProviderRuntimeToKv(kv, id, rt, env)
+        }
+      }
+      return mergeConfigAndRuntime(cfg, rt)
+    }
+  }
+
   const pool = await getProvidersPool(env)
   return pool.find(p => p.id === id) || null
 }
 
 export async function getProvidersByIds(ids: string[], env: Env): Promise<Provider[]> {
   if (!Array.isArray(ids) || ids.length === 0) return []
+  const kv = getKv(env)
+
+  if (kv) {
+    const configList = await readProvidersConfigFromKv(kv, env.APP_SECRET || '')
+    if (configList) {
+      const cfgMap = new Map(configList.map(p => [p.id, p]))
+      const matchedConfigs: Provider[] = []
+      for (const id of ids) {
+        const hit = cfgMap.get(id)
+        if (hit && !hit.isDeleted) {
+          matchedConfigs.push(hit)
+        }
+      }
+      if (matchedConfigs.length === 0) return []
+
+      const uniqueIds = Array.from(new Set(matchedConfigs.map(p => p.id)))
+      const runtimes = await Promise.all(
+        uniqueIds.map(id => readProviderRuntimeFromKv(kv, id))
+      )
+      const runtimeMap = new Map<string, ProviderRuntimeState | null>()
+      const missingIds: string[] = []
+      uniqueIds.forEach((id, idx) => {
+        runtimeMap.set(id, runtimes[idx])
+        if (runtimes[idx] === null) missingIds.push(id)
+      })
+
+      if (missingIds.length > 0 && env.DB) {
+        const dbRows = await dbGetProvidersByIds(env.DB, missingIds, env.APP_SECRET || '')
+        const backfillTasks: Promise<void>[] = []
+        for (const row of dbRows) {
+          const rt = extractRuntimeState(row)
+          runtimeMap.set(row.id, rt)
+          backfillTasks.push(writeProviderRuntimeToKv(kv, row.id, rt, env))
+        }
+        if (backfillTasks.length > 0) {
+          await Promise.all(backfillTasks)
+        }
+      }
+
+      return matchedConfigs.map(cfg => mergeConfigAndRuntime(cfg, runtimeMap.get(cfg.id) ?? null))
+    }
+  }
+
   const pool = await getProvidersPool(env)
   const map = new Map(pool.map(p => [p.id, p]))
   const ordered: Provider[] = []
@@ -358,6 +437,8 @@ export async function getProvidersByIds(ids: string[], env: Env): Promise<Provid
 
 /**
  * 原子更新单个 Provider 的独立运行态 Key (零整池读改写，并发更新其他源互不干扰，不触碰配置快照)
+ * 若运行态 Key 已因 TTL 过期而缺失且绑定了 D1，则先回源 D1 补齐完整运行态基线后再合并补丁，
+ * 避免局部更新静默清空 autoDisabled 或 lastTrafficInfo 等其他运行态字段。
  */
 export async function patchProviderRuntimeInCache(
   providerId: string,
@@ -368,14 +449,21 @@ export async function patchProviderRuntimeInCache(
   const kv = getKv(env)
   if (!kv || !providerId) return null
 
-  const existing = (await readProviderRuntimeFromKv(kv, providerId)) || {}
+  let existing = await readProviderRuntimeFromKv(kv, providerId)
+  if (!existing && env.DB) {
+    const dbRow = await dbGetProviderById(env.DB, providerId, env.APP_SECRET || '')
+    if (dbRow) {
+      existing = extractRuntimeState(dbRow)
+    }
+  }
+
   const nextState: ProviderRuntimeState = {
-    ...existing,
+    ...(existing || {}),
     ...patch,
     updatedAtMs: Date.now()
   }
 
-  await writeProviderRuntimeToKv(kv, providerId, nextState)
+  await writeProviderRuntimeToKv(kv, providerId, nextState, env)
   if (options.invalidateSub) {
     await invalidateSubCache(env)
   }
@@ -488,8 +576,13 @@ export async function saveProvidersPool(providersArray: Provider[], env: Env): P
 
     for (const p of normalizedList) {
       const prev = existingMap.get(p.id)
+      if (!prev) {
+        // 新建源预写初始运行态 Key，避免首次 getProvidersPool 触发整表 D1 回源
+        runtimeTasks.push(writeProviderRuntimeToKv(kv, p.id, extractRuntimeState(p), env))
+        continue
+      }
       const turnedOffAutoDisable =
-        prev && prev.autoDisabled && (p.providerType !== 'external' || !p.autoDisableOnExhaust)
+        prev.autoDisabled && (p.providerType !== 'external' || !p.autoDisableOnExhaust)
       if (turnedOffAutoDisable) {
         runtimeTasks.push(
           patchProviderRuntimeInCache(
@@ -619,12 +712,21 @@ async function getCacheVersion(kv: KVNamespace): Promise<string> {
   return (await kv.get(KEY_SUB_CACHE_VERSION)) || '1'
 }
 
-export async function getSubCachedEntry(token: string, env: Env): Promise<SubCacheEntry | null> {
+function buildSubCacheKey(token: string, origin: string, version: string): string {
+  const originKey = encodeURIComponent((origin || 'default').toLowerCase())
+  return `${PREFIX_SUB_YAML}${token}:${originKey}:${version}`
+}
+
+export async function getSubCachedEntry(
+  token: string,
+  origin: string,
+  env: Env
+): Promise<SubCacheEntry | null> {
   const kv = getKv(env)
   if (!kv || !token) return null
   try {
     const version = await getCacheVersion(kv)
-    const raw = await kv.get(`${PREFIX_SUB_YAML}${token}:${version}`)
+    const raw = await kv.get(buildSubCacheKey(token, origin, version))
     if (!raw) return null
     if (raw.startsWith('{')) {
       try {
@@ -638,12 +740,17 @@ export async function getSubCachedEntry(token: string, env: Env): Promise<SubCac
   }
 }
 
-export async function setSubCachedEntry(token: string, entry: SubCacheEntry, env: Env): Promise<void> {
+export async function setSubCachedEntry(
+  token: string,
+  origin: string,
+  entry: SubCacheEntry,
+  env: Env
+): Promise<void> {
   const kv = getKv(env)
   if (!kv || !token || !entry.yaml) return
   try {
     const version = await getCacheVersion(kv)
-    await kv.put(`${PREFIX_SUB_YAML}${token}:${version}`, JSON.stringify(entry), {
+    await kv.put(buildSubCacheKey(token, origin, version), JSON.stringify(entry), {
       expirationTtl: 3600
     })
   } catch {}

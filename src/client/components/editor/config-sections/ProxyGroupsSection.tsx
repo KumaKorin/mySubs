@@ -254,6 +254,7 @@ export const ProxyGroupsSection: React.FC<ProxyGroupsSectionProps> = ({
     next.splice(target, 0, item)
     commitGroups(next)
     if (selectedIdx === idx) setSelectedIdx(target)
+    else if (selectedIdx === target) setSelectedIdx(idx)
   }
 
   const toggleProxyMember = (memberName: string) => {

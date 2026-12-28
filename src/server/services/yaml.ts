@@ -83,12 +83,30 @@ export function filterActiveProviders(providers: Provider[]): {
   return { active, autoDisabled }
 }
 
+const YAML_RESERVED_SCALARS = new Set([
+  'true',
+  'false',
+  'null',
+  'yes',
+  'no',
+  'on',
+  'off',
+  'y',
+  'n',
+  '~'
+])
+
 /**
- * 安全格式化 YAML 键名 (含特殊字符或空格时自动加引号)
+ * 安全格式化 YAML 键名/标量字符串 (含特殊字符、空格、YAML 保留字或纯数字时自动加引号)
  */
-function formatYamlKey(name: string): string {
-  const trimmed = name.trim()
-  if (/^[a-zA-Z0-9_\-\u4e00-\u9fa5]+$/.test(trimmed)) {
+function formatYamlScalar(value: string): string {
+  const trimmed = String(value ?? '').trim()
+  if (
+    trimmed &&
+    /^[a-zA-Z0-9_\-\u4e00-\u9fa5]+$/.test(trimmed) &&
+    !YAML_RESERVED_SCALARS.has(trimmed.toLowerCase()) &&
+    !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)
+  ) {
     return trimmed
   }
   return JSON.stringify(trimmed)
@@ -148,13 +166,13 @@ function buildProxyProvidersResult(
 
     const cleanName = p.name.trim()
     activeNames.add(cleanName)
-    lines.push(`  ${formatYamlKey(cleanName)}:`)
-    lines.push(`    type: ${type}`)
+    lines.push(`  ${formatYamlScalar(cleanName)}:`)
+    lines.push(`    type: ${formatYamlScalar(type)}`)
     lines.push(`    interval: ${interval}`)
     lines.push(`    health-check:`)
     lines.push(`      enable: ${healthCheckEnable}`)
     lines.push(`      interval: ${healthCheckInterval}`)
-    lines.push(`    proxy: ${proxy}`)
+    lines.push(`    proxy: ${formatYamlScalar(proxy)}`)
     lines.push(`    url: ${JSON.stringify(targetUrl)}`)
   }
 
@@ -288,8 +306,8 @@ export function assembleFinalYaml(
   const proxyTemplate = effectiveProxy.proxyUrlTemplate
   cleanBaseYaml = applyGithubProxy(cleanBaseYaml, ghMode, options.ghWorkerUrl, proxyTemplate)
 
-  // 移除 baseYaml 中已有的 proxy-providers 段落
-  const regex = /^proxy-providers:\s*[\r\n]+(?:(?:\s+.*|[\r\n]+)*)(?=\r?\n[^\s#]|\s*$)/m
+  // 移除 baseYaml 中已有的 proxy-providers 段落 (兼容多行块与单行 proxy-providers: {} / null)
+  const regex = /^proxy-providers:[ \t]*(?:[^\r\n]*)?(?:[\r\n]+(?:[ \t]+.*|[\r\n]+)*)?(?=\r?\n[^\s#]|\s*$)/m
   if (regex.test(cleanBaseYaml)) {
     cleanBaseYaml = cleanBaseYaml.replace(regex, '').trim()
   }

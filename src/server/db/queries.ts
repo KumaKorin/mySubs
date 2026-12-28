@@ -544,22 +544,6 @@ export async function logRequest(db: D1Database | undefined, logEntry: PullLog):
         logEntry.user_info || null
       )
       .run()
-
-    if (
-      logEntry.target_id &&
-      (logEntry.request_type === 'provider' ||
-        logEntry.request_type === 'provider-proxy' ||
-        logEntry.request_type === 'provider-merged')
-    ) {
-      const updates: string[] = ['last_fetched_at = CURRENT_TIMESTAMP', 'last_status = ?']
-      const binds: Array<string | number> = [logEntry.status_code]
-      if (logEntry.user_info) {
-        updates.push('last_traffic_info = ?')
-        binds.push(logEntry.user_info)
-      }
-      binds.push(logEntry.target_id)
-      await db.prepare(`UPDATE providers SET ${updates.join(', ')} WHERE id = ?`).bind(...binds).run()
-    }
   } catch (err) {
     console.error('logRequest error:', err)
   }

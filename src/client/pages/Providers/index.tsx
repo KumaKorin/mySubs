@@ -72,7 +72,7 @@ interface MergedPreviewData {
 }
 
 export const ProvidersPage: React.FC = () => {
-  const { data, setProvidersPool } = useAppData()
+  const { data, setProvidersPool, refreshData } = useAppData()
   const { success, error } = useToast()
   const { confirm } = useDialog()
 
@@ -122,8 +122,8 @@ export const ProvidersPage: React.FC = () => {
 
       if (res.success && res.data) {
         const d = res.data
-        setProvidersPool(
-          providers.map(p =>
+        setProvidersPool(prev =>
+          prev.map(p =>
             p.id === id
               ? {
                   ...p,
@@ -179,8 +179,8 @@ export const ProvidersPage: React.FC = () => {
         const resultMap = new Map((res.data.results || []).map(r => [r.id, r]))
         const nowIso = new Date().toISOString()
 
-        setProvidersPool(
-          providers.map(local => {
+        setProvidersPool(prev =>
+          prev.map(local => {
             const sp = serverMap.get(local.id)
             const r = resultMap.get(local.id)
             if (!sp && !r) return local
@@ -212,8 +212,8 @@ export const ProvidersPage: React.FC = () => {
   const handleManualRestore = async (id: string) => {
     const res = await apiRequest(`/api/providers/${id}/restore`, { method: 'POST' })
     if (res.success) {
-      setProvidersPool(
-        providers.map(p =>
+      setProvidersPool(prev =>
+        prev.map(p =>
           p.id === id ? { ...p, autoDisabled: false, autoDisabledReason: null, autoDisabledAt: null } : p
         )
       )
@@ -271,7 +271,7 @@ export const ProvidersPage: React.FC = () => {
       mergeConfig: providerType === 'merged' ? { ...DEFAULT_MERGE_CONFIG } : undefined
     }
 
-    setProvidersPool([...providers, newProv])
+    setProvidersPool(prev => [...prev, newProv])
     success(`已新增「${baseName}」，完善后点击保存`)
   }
 
@@ -284,8 +284,8 @@ export const ProvidersPage: React.FC = () => {
     })
 
     if (confirmed) {
-      setProvidersPool(
-        providers
+      setProvidersPool(prev =>
+        prev
           .filter(p => p.id !== id)
           .map(p =>
             p.providerType === 'merged' && Array.isArray(p.mergeSourceIds)
@@ -298,49 +298,55 @@ export const ProvidersPage: React.FC = () => {
   }
 
   const handleUpdateProvider = (id: string, fields: Partial<Provider>) => {
-    setProvidersPool(providers.map(p => (p.id === id ? { ...p, ...fields } : p)))
+    setProvidersPool(prev => prev.map(p => (p.id === id ? { ...p, ...fields } : p)))
   }
 
   const toggleMergeSource = (mergedId: string, sourceId: string) => {
-    const target = providers.find(p => p.id === mergedId)
-    if (!target) return
-    const current = Array.isArray(target.mergeSourceIds) ? [...target.mergeSourceIds] : []
-    const next = current.includes(sourceId)
-      ? current.filter(x => x !== sourceId)
-      : [...current, sourceId]
-    handleUpdateProvider(mergedId, { mergeSourceIds: next })
+    setProvidersPool(prev =>
+      prev.map(p => {
+        if (p.id !== mergedId) return p
+        const current = Array.isArray(p.mergeSourceIds) ? [...p.mergeSourceIds] : []
+        const next = current.includes(sourceId)
+          ? current.filter(x => x !== sourceId)
+          : [...current, sourceId]
+        return { ...p, mergeSourceIds: next }
+      })
+    )
   }
 
   const updateMergeConfig = (mergedId: string, partial: Partial<MergeProviderConfig>) => {
-    const target = providers.find(p => p.id === mergedId)
-    if (!target) return
-    handleUpdateProvider(mergedId, {
-      mergeConfig: {
-        ...DEFAULT_MERGE_CONFIG,
-        ...(target.mergeConfig || {}),
-        ...partial
-      }
-    })
+    setProvidersPool(prev =>
+      prev.map(p => {
+        if (p.id !== mergedId) return p
+        return {
+          ...p,
+          mergeConfig: {
+            ...DEFAULT_MERGE_CONFIG,
+            ...(p.mergeConfig || {}),
+            ...partial
+          }
+        }
+      })
+    )
   }
 
   const handleSave = async () => {
-    const normalizedProviders = providers.map(p => {
-      if (!p.id || !UUID_REGEX.test(p.id)) {
-        return { ...p, id: crypto.randomUUID() }
-      }
-      return p
-    })
-    setProvidersPool(normalizedProviders)
+    // 保留旧的非 UUID ID 交由后端统一执行 idMigrationMap，以确保 mergeSourceIds 与 profiles 级联迁移
+    const hadLegacyIds = providers.some(p => !p.id || !UUID_REGEX.test(p.id))
 
     setSaving(true)
     try {
       const res = await apiRequest<Provider[]>('/api/providers', {
         method: 'POST',
-        body: JSON.stringify({ providers: normalizedProviders })
+        body: JSON.stringify({ providers })
       })
 
       if (res.success) {
-        if (res.data) setProvidersPool(res.data)
+        if (hadLegacyIds) {
+          await refreshData()
+        } else if (res.data) {
+          setProvidersPool(res.data)
+        }
         success('资源池配置已保存')
       } else {
         error(res.error || '保存失败')
@@ -667,10 +673,10 @@ export const ProvidersPage: React.FC = () => {
                                   </span>
                                   <span
                                     className={`px-1.5 py-0.5 rounded text-xs font-mono uppercase shrink-0 ${getProtocolBadgeClass(
-                                      node.type
+                                      node.rawProtocol || node.type
                                     )}`}
                                   >
-                                    {node.type}
+                                    {node.rawProtocol || node.type}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between text-xs text-muted-foreground font-mono">

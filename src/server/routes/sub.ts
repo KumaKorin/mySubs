@@ -13,7 +13,7 @@ import {
 } from '../services/cache.js'
 import { assembleFinalYaml } from '../services/yaml.js'
 import { logRequest } from '../db/queries.js'
-import { extractClientInfo } from '../utils/http.js'
+import { extractClientInfo, getPublicOrigin } from '../utils/http.js'
 
 export const subRoute = new Hono<AppContext>()
 
@@ -37,9 +37,11 @@ subRoute.get('/', async (c) => {
     return c.text('Missing token parameter', 400)
   }
 
+  const currentOrigin = getPublicOrigin(c)
+
   try {
-    // 1. 优先从 KV 边缘缓存直出已组装的完整 Clash YAML (0 DB 读，0 CPU 消耗，保留文件名与 profile 审计信息)
-    const cachedEntry = await getSubCachedEntry(queryToken, c.env)
+    // 1. 优先从 KV 边缘缓存直出已组装的完整 Clash YAML (按 token + origin 隔离，0 DB 读，保留文件名与 profile 审计信息)
+    const cachedEntry = await getSubCachedEntry(queryToken, currentOrigin, c.env)
     if (cachedEntry) {
       const durationMs = Date.now() - reqStartTime
       c.executionCtx?.waitUntil(
@@ -97,7 +99,6 @@ subRoute.get('/', async (c) => {
       getSystemSettings(c.env)
     ])
 
-    const currentOrigin = c.req.url ? new URL(c.req.url).origin : ''
     const prefix = c.get('entrancePrefix') || ''
     const tokenParam = encodeURIComponent(queryToken)
 
@@ -110,10 +111,11 @@ subRoute.get('/', async (c) => {
       profile: targetProfile
     })
 
-    // 写入 KV 边缘极速缓存 (带 profile 元信息)
+    // 写入 KV 边缘极速缓存 (带 profile 元信息，按 origin 隔离)
     c.executionCtx?.waitUntil(
       setSubCachedEntry(
         queryToken,
+        currentOrigin,
         {
           yaml: finalYaml,
           profileId: targetProfile.id,

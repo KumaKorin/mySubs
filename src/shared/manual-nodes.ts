@@ -82,6 +82,9 @@ export interface ManualNodeConfig {
   tfo?: boolean
   mptcp?: boolean
   customFieldsYaml?: string
+  // 非内置 8 协议的原始透传信息，避免在可视化视图切换/保存时被静默改写为 socks5
+  rawProtocol?: string
+  rawProxy?: Record<string, unknown>
 }
 
 export const SUPPORTED_PROTOCOLS: ManualNodeProtocol[] = [
@@ -253,6 +256,9 @@ function buildTransportOpts(
  */
 export function validateManualNode(node: ManualNodeConfig): string | null {
   if (!node.name?.trim()) return '请填写节点名称'
+  if (node.rawProtocol) {
+    return null
+  }
   if (!node.server?.trim()) return '请填写服务器地址 (IP 或域名)'
   const port = Number(node.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -292,6 +298,27 @@ export function validateManualNode(node: ManualNodeConfig): string | null {
  * 将可视化 ManualNodeConfig 转换为严格符合 Clash / Mihomo 规范的代理字典
  */
 export function configToClashProxy(node: ManualNodeConfig): Record<string, unknown> {
+  if (node.rawProtocol) {
+    const rawOut: Record<string, unknown> = {
+      ...(node.rawProxy || {}),
+      name: node.name.trim() || '未命名节点',
+      type: node.rawProtocol
+    }
+    if (node.server?.trim()) rawOut.server = node.server.trim()
+    if (Number(node.port) > 0) rawOut.port = Number(node.port)
+    if (node.customFieldsYaml && node.customFieldsYaml.trim()) {
+      try {
+        const extraObj = yaml.load(node.customFieldsYaml)
+        if (isPlainObject(extraObj)) {
+          return deepMergeRecords(rawOut, extraObj)
+        }
+      } catch {
+        // 忽略尚未写完的草稿扩展字段
+      }
+    }
+    return rawOut
+  }
+
   const p: Record<string, unknown> = {
     name: node.name.trim() || '未命名节点',
     type: node.type,
@@ -692,12 +719,39 @@ const KNOWN_TOP_PROPS = new Set([
  */
 export function clashProxyToConfig(rawProxy: Record<string, any>, fallbackIdx = 0): ManualNodeConfig {
   const rawType = String(rawProxy.type || 'socks5').toLowerCase()
+  const isKnownProtocol =
+    rawType === 'hy2' || SUPPORTED_PROTOCOLS.includes(rawType as ManualNodeProtocol)
   const normalizedType: ManualNodeProtocol =
     rawType === 'hy2'
       ? 'hysteria2'
-      : SUPPORTED_PROTOCOLS.includes(rawType as ManualNodeProtocol)
+      : isKnownProtocol
       ? (rawType as ManualNodeProtocol)
       : 'socks5'
+
+  if (!isKnownProtocol) {
+    const extraOnly: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(rawProxy)) {
+      if (k !== 'name' && k !== 'type' && k !== 'server' && k !== 'port') {
+        extraOnly[k] = v
+      }
+    }
+    let customFieldsYaml = ''
+    if (Object.keys(extraOnly).length > 0) {
+      try {
+        customFieldsYaml = yaml.dump(extraOnly, { indent: 2, lineWidth: -1, noRefs: true }).trim()
+      } catch {}
+    }
+    return {
+      id: generateNodeId(),
+      name: ensureString(rawProxy.name) || `节点-${fallbackIdx + 1}`,
+      type: 'socks5',
+      server: ensureString(rawProxy.server),
+      port: Number(rawProxy.port) || 0,
+      customFieldsYaml,
+      rawProtocol: rawType,
+      rawProxy: { ...rawProxy }
+    }
+  }
 
   const remaining: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(rawProxy)) {
@@ -1047,7 +1101,9 @@ export function parseProxyUri(rawUri: string): ManualNodeConfig | null {
           const rawPluginName = segments[0].trim()
           node.plugin = rawPluginName === 'obfs-local' || rawPluginName === 'simple-obfs' ? 'obfs' : rawPluginName
           for (const seg of segments.slice(1)) {
-            const [pk, pv] = seg.split('=')
+            const eqIdx = seg.indexOf('=')
+            const pk = eqIdx >= 0 ? seg.slice(0, eqIdx) : seg
+            const pv = eqIdx >= 0 ? seg.slice(eqIdx + 1) : undefined
             if (!pk) continue
             const key = pk.trim()
             const val = pv !== undefined ? pv.trim() : 'true'
@@ -1115,7 +1171,9 @@ export function parseProxyUri(rawUri: string): ManualNodeConfig | null {
       const node = createDefaultNode('trojan', name)
       node.server = server
       node.port = port
-      node.password = safeDecodeURIComponent(url.username)
+      node.password = url.password
+        ? `${safeDecodeURIComponent(url.username)}:${safeDecodeURIComponent(url.password)}`
+        : safeDecodeURIComponent(url.username)
       node.sni = params.get('sni') || params.get('peer') || ''
       node.servername = node.sni
       node.skipCertVerify = isTruthyParam(params.get('allowInsecure') || params.get('insecure'))

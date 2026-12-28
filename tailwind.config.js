@@ -40,6 +40,15 @@ export default {
       fontFamily: {
         mono: ['JetBrains Mono', 'monospace'],
         sans: ['Plus Jakarta Sans', 'system-ui', 'sans-serif']
+      },
+      borderWidth: {
+        DEFAULT: '0.5px'
+      },
+      transitionDuration: {
+        DEFAULT: '250ms'
+      },
+      transitionTimingFunction: {
+        DEFAULT: 'ease-out'
       }
     },
   },

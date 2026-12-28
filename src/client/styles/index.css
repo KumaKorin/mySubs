@@ -78,32 +78,6 @@
   }
 }
 
-/* 0.5px 精细边框覆写 (兼顾高分屏与标准屏) */
-.border {
-  border-width: 0.5px;
-}
-.border-t {
-  border-top-width: 0.5px;
-}
-.border-b {
-  border-bottom-width: 0.5px;
-}
-.border-l {
-  border-left-width: 0.5px;
-}
-.border-r {
-  border-right-width: 0.5px;
-}
-
-/* 统一过渡曲线 */
-.transition-colors,
-.transition-all,
-.transition-opacity,
-.transition-transform {
-  transition-duration: 250ms;
-  transition-timing-function: ease-out;
-}
-
 /* 滚动条样式 */
 ::-webkit-scrollbar {
   width: 6px;

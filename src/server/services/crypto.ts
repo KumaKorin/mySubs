@@ -41,7 +41,12 @@ function getAesKey(rawSecret: string): Promise<CryptoKey> {
   const keyPromise = (async () => {
     const hashBuffer = await crypto.subtle.digest('SHA-256', strToU8(rawSecret) as unknown as BufferSource)
     return crypto.subtle.importKey('raw', hashBuffer, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
-  })()
+  })().catch(err => {
+    if (aesKeyCache.get(rawSecret) === keyPromise) {
+      aesKeyCache.delete(rawSecret)
+    }
+    throw err
+  })
 
   if (aesKeyCache.size > 8) aesKeyCache.clear()
   aesKeyCache.set(rawSecret, keyPromise)
@@ -52,13 +57,20 @@ function getHmacKey(rawSecret: string): Promise<CryptoKey> {
   const cached = hmacKeyCache.get(rawSecret)
   if (cached) return cached
 
-  const keyPromise = crypto.subtle.importKey(
-    'raw',
-    strToU8(rawSecret) as unknown as BufferSource,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  )
+  const keyPromise = crypto.subtle
+    .importKey(
+      'raw',
+      strToU8(rawSecret) as unknown as BufferSource,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    )
+    .catch(err => {
+      if (hmacKeyCache.get(rawSecret) === keyPromise) {
+        hmacKeyCache.delete(rawSecret)
+      }
+      throw err
+    })
 
   if (hmacKeyCache.size > 8) hmacKeyCache.clear()
   hmacKeyCache.set(rawSecret, keyPromise)

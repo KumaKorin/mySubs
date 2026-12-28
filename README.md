@@ -245,11 +245,11 @@ mySubs/
 
 | 路径 | 方法 | 鉴权要求 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `/sub?token=<TOKEN>` | `GET` | Token 校验 | 拉取动态装配后的 Clash / Mihomo YAML 订阅（自动排除已自动停用的源） |
-| `/provider/custom/:id` | `GET` | Token 校验 | 下发伪装手动节点源 YAML |
-| `/provider/proxy/:id` | `GET` | Token 校验 | 外部订阅源中转代理或 302 防扫描跳转（实时同步流量与启停状态） |
-| `/provider/merged/:id` | `GET` | Token 校验 | 下发多订阅聚合合并后的节点与汇总流量报头（支持 `?refresh=1` 强制刷新） |
-| `/gh-proxy` | `GET` | Token 校验 | GitHub 规则集代理加速分发 |
+| `<SECURE_ENTRANCE>/sub?token=<TOKEN>` | `GET` | Token 校验 | 拉取动态装配后的 Clash / Mihomo YAML 订阅（自动排除已自动停用的源） |
+| `<SECURE_ENTRANCE>/provider/custom/:id` | `GET` | Token 校验 | 下发伪装手动节点源 YAML |
+| `<SECURE_ENTRANCE>/provider/proxy/:id` | `GET` | Token 校验 | 外部订阅源中转代理或 302 防扫描跳转（实时同步流量与启停状态） |
+| `<SECURE_ENTRANCE>/provider/merged/:id` | `GET` | Token 校验 | 下发多订阅聚合合并后的节点与汇总流量报头（支持 `?refresh=1` 强制刷新） |
+| `<SECURE_ENTRANCE>/gh-proxy` | `GET` | Token 校验 | GitHub 规则集代理加速分发 |
 | `<SECURE_ENTRANCE>/api/auth/login` | `POST` | 免登录 | 管理员登录并写入签名 Cookie |
 | `<SECURE_ENTRANCE>/api/auth/logout` | `POST` | Cookie | 注销退出并清除会话 |
 | `<SECURE_ENTRANCE>/api/config/data` | `GET` | Cookie | 控制台初始化全量配置数据 |
